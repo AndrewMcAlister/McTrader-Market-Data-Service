@@ -54,12 +54,16 @@ pub trait BulkPullRepository: Send + Sync {
 }
 
 /// The marker for one `(market, session)`.
+///
+/// `[RowCount]` is bracketed because ROWCOUNT is a T-SQL keyword. T-SQL does not tell a caller
+/// that a column name is reserved — it fails to parse the CREATE, and the whole schema script
+/// is one transaction, so an unbracketed name here costs both new tables.
 const MARKER_SQL: &str =
-    "SELECT RowCount FROM dbo.BulkSnapshotPull WHERE Market = @P1 AND SessionDate = @P2";
+    "SELECT [RowCount] FROM dbo.BulkSnapshotPull WHERE Market = @P1 AND SessionDate = @P2";
 
 /// The newest marker before a session, which is the completeness baseline.
 const LATEST_BEFORE_SQL: &str = "\
-SELECT TOP (1) SessionDate, RowCount FROM dbo.BulkSnapshotPull \
+SELECT TOP (1) SessionDate, [RowCount] FROM dbo.BulkSnapshotPull \
  WHERE Market = @P1 AND SessionDate < @P2 \
  ORDER BY SessionDate DESC";
 
@@ -69,8 +73,8 @@ MERGE dbo.BulkSnapshotPull AS target \
 USING (SELECT @P1 AS Market, @P2 AS SessionDate) AS source \
     ON target.Market = source.Market AND target.SessionDate = source.SessionDate \
 WHEN MATCHED THEN UPDATE SET \
-    RowCount = @P3, Provider = @P4, CompletedUtc = SYSUTCDATETIME() \
-WHEN NOT MATCHED THEN INSERT (Market, SessionDate, RowCount, Provider) \
+    [RowCount] = @P3, Provider = @P4, CompletedUtc = SYSUTCDATETIME() \
+WHEN NOT MATCHED THEN INSERT (Market, SessionDate, [RowCount], Provider) \
     VALUES (@P1, @P2, @P3, @P4);";
 
 #[async_trait]
@@ -172,7 +176,21 @@ mod tests {
     fn a_re_pull_updates_the_recorded_count_rather_than_duplicating_the_row() {
         assert_eq!(RECORD_SQL.matches("MERGE dbo.BulkSnapshotPull").count(), 1);
         assert!(RECORD_SQL.contains("WHEN MATCHED THEN UPDATE SET"));
-        assert!(RECORD_SQL.contains("RowCount = @P3"));
-        assert!(RECORD_SQL.contains("WHEN NOT MATCHED THEN INSERT (Market, SessionDate, RowCount"));
+        assert!(RECORD_SQL.contains("[RowCount] = @P3"));
+        assert!(RECORD_SQL.contains("WHEN NOT MATCHED THEN INSERT (Market, SessionDate, [RowCount]"));
+    }
+
+    #[test]
+    fn the_reserved_rowcount_keyword_is_always_bracketed() {
+        // A bare ROWCOUNT is a T-SQL keyword: the server refuses to parse the statement, and the
+        // schema's single transaction then rolls back every table the script would have created.
+        // Every occurrence in these statements must therefore be `[RowCount]`.
+        for sql in [MARKER_SQL, LATEST_BEFORE_SQL, RECORD_SQL] {
+            let bare = sql.replace("[RowCount]", "");
+            assert!(
+                !bare.to_lowercase().contains("rowcount"),
+                "an unbracketed RowCount in: {sql}"
+            );
+        }
     }
 }

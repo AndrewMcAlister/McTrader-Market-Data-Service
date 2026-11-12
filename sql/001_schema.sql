@@ -568,14 +568,18 @@ GO
    per session, not per symbol.
 
    The column is Market, not Exchange, because the bulk pull is keyed by the vendor's market
-   parameter and the endpoint's response uses the same word. */
+   parameter and the endpoint's response uses the same word.
+
+   [RowCount] is bracketed because ROWCOUNT is a T-SQL keyword: unbracketed, the CREATE fails to
+   parse and -- because the whole script runs in one transaction -- that failure rolls back both
+   new tables. Same convention as [Open], [High], [Low] and [Close] above. */
 
 IF OBJECT_ID('dbo.BulkSnapshotPull', 'U') IS NULL
 BEGIN
     CREATE TABLE dbo.BulkSnapshotPull (
         Market       varchar(8)  NOT NULL,
         SessionDate  date        NOT NULL,
-        RowCount     int         NOT NULL,
+        [RowCount]   int         NOT NULL,
         Provider     varchar(16) NOT NULL,
         CompletedUtc datetime2   NOT NULL CONSTRAINT DF_BulkSnapshotPull_CompletedUtc DEFAULT (SYSUTCDATETIME()),
         CONSTRAINT PK_BulkSnapshotPull PRIMARY KEY CLUSTERED (Market, SessionDate)
@@ -626,6 +630,6 @@ IF OBJECT_ID('dbo.RequestTypes', 'U') IS NOT NULL
                 (N''/screener'', N''/screener'', N''flat'', 5,
                  ''2026-11-12'',
                  N''Measured: the estate ledger shows 108 screener calls costing 540 units (5 each), and the /profile fan-out is one pinned screener call per uncached symbol.'',
-                 N''Flat 5 per call, whatever the row count and whatever the limit. POST /screener bills once per request; POST /profile bills once per uncached symbol.''',
+                 N''Flat 5 per call, whatever the row count and whatever the limit. POST /screener bills once per request; POST /profile bills once per uncached symbol.'',
                  0);';
 GO

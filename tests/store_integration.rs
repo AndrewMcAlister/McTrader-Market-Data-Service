@@ -282,3 +282,50 @@ async fn the_embedded_schema_applies_to_a_disposable_database() {
     let batches = store.ensure_schema().await.expect("the schema applies");
     assert!(batches > 1);
 }
+
+#[tokio::test]
+async fn the_spend_ledger_counts_one_call_once_after_the_schema_ran() {
+    let Some(database) = database() else {
+        return;
+    };
+    if std::env::var("MDS_TEST_SCHEMA").ok().as_deref() != Some("1") {
+        return;
+    }
+    let store = store(&database).await;
+
+    // The bug this pins: `sql/001_schema.sql` opens with `SET NOCOUNT ON`, which is
+    // session-scoped. A connection that has run the schema and gone back to the pool used to
+    // report "0 rows affected" for every UPDATE, so the ledger's update-or-insert always took
+    // the insert branch, lost the duplicate-key race with its own row, and applied the UPDATE a
+    // second time — counting every call twice. Running the schema first is what makes this test
+    // fail on the old code and pass on the fixed one.
+    store.ensure_schema().await.expect("the schema applies");
+
+    let caller = format!("mmds-ledger-test-{}", std::process::id());
+    let day = mmds::usage::today_local();
+    for _ in 0..3 {
+        store
+            .record_usage("/screener", &caller, 1, 0, 5, Some(day))
+            .await
+            .expect("the ledger writes");
+    }
+
+    let summary = store.usage_summary(Some(day)).await.expect("the summary reads");
+    let row = summary
+        .by_caller
+        .iter()
+        .find(|row| row.caller == caller)
+        .expect("the test caller has a ledger row");
+    assert_eq!(row.calls, 3, "three recorded calls must be three calls");
+    assert_eq!(row.cost, 15, "three five-unit calls must cost fifteen units");
+
+    // Leave a shared test database as it was found.
+    let mut client = raw_client(&database).await;
+    execute(
+        &mut client,
+        "DELETE FROM dbo.EODHDUsage WHERE Caller = @P1",
+        &[SqlParam::text(&caller)],
+    )
+    .await
+    .expect("the test rows are removed");
+}

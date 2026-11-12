@@ -59,9 +59,19 @@ pub async fn ensure_schema(client: &mut SqlConnection) -> Result<usize, StoreErr
             )));
         }
     }
+    // The script opens with `SET NOCOUNT ON` so a manual run is quiet. That switch is
+    // session-scoped and the connection goes back to the pool afterwards, where a suppressed
+    // row count would make every later `execute()` report "no rows affected" — which turned the
+    // usage ledger's update-or-insert into two updates. Restore it before releasing the
+    // connection; the ledger no longer depends on the count, but nothing should inherit a
+    // mutated session either.
+    run_batch(client, RESTORE_SESSION_SQL).await?;
     client.commit_transaction().await?;
     Ok(batches.len())
 }
+
+/// Undo the one connection setting the schema script changes.
+const RESTORE_SESSION_SQL: &str = "SET NOCOUNT OFF;";
 
 /// Run one batch and drain every result set it leaves open.
 async fn run_batch(client: &mut SqlConnection, batch: &str) -> Result<(), tiberius::error::Error> {
@@ -107,6 +117,53 @@ mod tests {
     fn the_screener_tariff_row_is_guarded_and_flat_five() {
         assert!(SCHEMA_SQL.contains("RequestType = N''/screener''"));
         assert!(SCHEMA_SQL.contains("N''flat'', 5"));
+    }
+
+    #[test]
+    fn every_dynamic_sql_block_is_a_balanced_string_literal() {
+        // `EXEC sp_executesql N'...'` quotes an entire statement as one literal, so every inner
+        // apostrophe must be doubled. A single stray one closes the literal early: the server
+        // then reports "incorrect syntax near ..." plus "unclosed quotation mark", which reads
+        // like a fault in the quoted statement rather than in the quoting. That is exactly how
+        // the /screener tariff row shipped broken, so it is checked here without a database.
+        let mut checked = 0usize;
+        for batch in script_batches(SCHEMA_SQL) {
+            let Some(at) = batch.find("sp_executesql N'") else {
+                continue;
+            };
+            checked += 1;
+            let literal = batch[at + "sp_executesql N".len()..].trim_end();
+            assert!(
+                literal.starts_with('\'') && literal.ends_with("';"),
+                "an unbalanced dynamic SQL literal in this batch: {literal}"
+            );
+            let inner = &literal[1..literal.len() - 2];
+            assert!(
+                !inner.replace("''", "").contains('\''),
+                "an odd apostrophe inside the dynamic SQL literal: {inner}"
+            );
+        }
+        assert_eq!(
+            checked, 2,
+            "expected the two guarded tariff blocks (AU bulk and /screener)"
+        );
+    }
+
+    #[test]
+    fn the_reserved_rowcount_column_is_bracketed_in_the_ddl() {
+        // ROWCOUNT is a T-SQL keyword. An unbracketed column name fails to parse, and because
+        // ensure_schema runs the whole script in one transaction, that one failure would roll
+        // back both new tables — which is exactly what happened before this test existed.
+        assert!(SCHEMA_SQL.contains("[RowCount]   int         NOT NULL"));
+        let create = SCHEMA_SQL
+            .split("CREATE TABLE dbo.BulkSnapshotPull")
+            .nth(1)
+            .unwrap_or_default();
+        let body = &create[..create.find("GO").unwrap_or(create.len())];
+        assert!(
+            !body.replace("[RowCount]", "").contains("RowCount"),
+            "an unbracketed RowCount in the BulkSnapshotPull CREATE: {body}"
+        );
     }
 
     #[test]

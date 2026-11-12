@@ -1,9 +1,18 @@
 //! The vendor-spend tables: `dbo.RequestTypes` read, `dbo.EODHDUsage` written.
 //!
-//! `record_usage` is UPDATE-then-INSERT rather than `MERGE`. `MERGE` has a well-known race
-//! under concurrency, and the INSERT can lose a race here too, so a duplicate-key failure
-//! retries the UPDATE once. At this volume a collision is rare; losing the row because of one
-//! would be the accounting hole this table exists to close.
+//! `record_usage` is one server-side batch: UPDATE, and INSERT only when `@@ROWCOUNT` says the
+//! UPDATE matched nothing. It deliberately does **not** branch on the row count the driver
+//! reports, because that number is a client-side convenience with a session-scoped switch
+//! behind it: `SET NOCOUNT ON` (which the schema script sets) suppresses the DONE token the
+//! count comes from, and a connection that ran the schema returns to the pool with it still on.
+//! Under that switch the old client-side branch always believed the UPDATE had missed, inserted,
+//! lost the duplicate-key race with its own just-updated row, and re-ran the UPDATE — counting
+//! every call twice. `@@ROWCOUNT` is unaffected by the switch, so the batch is correct either
+//! way.
+//!
+//! The INSERT can still lose a genuine race with another process, so a duplicate-key failure
+//! retries the whole batch once. At this volume a collision is rare; losing the row because of
+//! one would be the accounting hole this table exists to close.
 
 use async_trait::async_trait;
 use chrono::NaiveDate;
@@ -14,11 +23,16 @@ use super::connection::SqlServerStore;
 use super::error::{is_duplicate_key_error, StoreError};
 use super::models::{UsageByCaller, UsageByRequestType, UsageSummary};
 use super::query::{
-    bind, execute, integer, query_rows, required_integer, required_text, text, SqlParam,
+    bind, integer, query_rows, required_integer, required_text, text, SqlParam,
 };
 
-/// Add one batch of calls to an existing ledger row.
-const UPDATE_USAGE: &str = "\
+/// Add one batch of calls to the ledger, creating today's row when it is absent.
+///
+/// One batch on purpose: the INSERT is decided by the server's own `@@ROWCOUNT`, not by a count
+/// the driver reports, so a session with `NOCOUNT ON` cannot turn one call into two (see the
+/// module doc). Parameters are referenced twice — the UPDATE uses `@P1..@P6` and the INSERT
+/// reuses `@P4..@P6` for the day, caller and request type.
+const UPSERT_USAGE: &str = "\
 UPDATE dbo.EODHDUsage
    SET Calls = Calls + @P1,
        Symbols = Symbols + @P2,
@@ -27,13 +41,11 @@ UPDATE dbo.EODHDUsage
                         THEN SYSDATETIME() ELSE FirstSeen END,
        LastSeen = CASE WHEN SYSDATETIME() > LastSeen
                        THEN SYSDATETIME() ELSE LastSeen END
- WHERE UsageDate = @P4 AND Caller = @P5 AND RequestType = @P6";
-
-/// Create today's ledger row when the UPDATE matched nothing.
-const INSERT_USAGE: &str = "\
-INSERT INTO dbo.EODHDUsage
-    (UsageDate, Caller, RequestType, Calls, Symbols, CostTotal, FirstSeen, LastSeen)
-VALUES (@P1, @P2, @P3, @P4, @P5, @P6, SYSDATETIME(), SYSDATETIME())";
+ WHERE UsageDate = @P4 AND Caller = @P5 AND RequestType = @P6;
+IF @@ROWCOUNT = 0
+    INSERT INTO dbo.EODHDUsage
+        (UsageDate, Caller, RequestType, Calls, Symbols, CostTotal, FirstSeen, LastSeen)
+    VALUES (@P4, @P5, @P6, @P1, @P2, @P3, SYSDATETIME(), SYSDATETIME());";
 
 /// The measured tariff. Read once at startup and cached by the caller.
 const REQUEST_TYPES_SQL: &str = "\
@@ -120,47 +132,29 @@ impl UsageRepository for SqlServerStore {
         usage_date: Option<NaiveDate>,
     ) -> Result<(), StoreError> {
         let day = usage_date.unwrap_or_else(today_local);
-        let update_params = [
+        // The parameter order is the UPDATE's, because the INSERT reuses @P4..@P6 for the key.
+        let params = [
             SqlParam::integer(calls),
             SqlParam::integer(symbols),
             SqlParam::integer(cost),
             SqlParam::date(day),
             SqlParam::text(caller),
             SqlParam::text(request_type),
-        ];
-        let insert_params = [
-            SqlParam::date(day),
-            SqlParam::text(caller),
-            SqlParam::text(request_type),
-            SqlParam::integer(calls),
-            SqlParam::integer(symbols),
-            SqlParam::integer(cost),
         ];
 
         let mut client = self.connection().await?;
         client.begin_transaction().await?;
-        let updated = match execute(&mut client, UPDATE_USAGE, &update_params).await {
-            Ok(updated) => updated,
-            Err(error) => {
+        let bound = bind(&params);
+        if let Err(error) = client.execute(UPSERT_USAGE, &bound).await {
+            if !is_duplicate_key_error(&error) {
                 let _ = client.rollback_transaction().await;
-                return Err(error);
+                return Err(error.into());
             }
-        };
-        if updated == 0 {
-            let bound = bind(&insert_params);
-            match client.execute(INSERT_USAGE, &bound).await {
-                Ok(_) => {}
-                Err(error) if is_duplicate_key_error(&error) => {
-                    // Another thread inserted the same key between the UPDATE and the INSERT.
-                    if let Err(retry) = execute(&mut client, UPDATE_USAGE, &update_params).await {
-                        let _ = client.rollback_transaction().await;
-                        return Err(retry);
-                    }
-                }
-                Err(error) => {
-                    let _ = client.rollback_transaction().await;
-                    return Err(error.into());
-                }
+            // Another process inserted the same key between this batch's UPDATE and INSERT.
+            // The UPDATE has therefore not been applied, so retrying the whole batch is safe.
+            if let Err(retry) = client.execute(UPSERT_USAGE, &bound).await {
+                let _ = client.rollback_transaction().await;
+                return Err(retry.into());
             }
         }
         client.commit_transaction().await?;
@@ -246,18 +240,31 @@ mod tests {
 
     #[test]
     fn the_update_adds_to_every_counter_and_keeps_the_first_and_last_seen() {
-        assert!(UPDATE_USAGE.contains("Calls = Calls + @P1"));
-        assert!(UPDATE_USAGE.contains("Symbols = Symbols + @P2"));
-        assert!(UPDATE_USAGE.contains("CostTotal = CostTotal + @P3"));
-        assert!(UPDATE_USAGE.contains("WHEN SYSDATETIME() < FirstSeen"));
-        assert!(UPDATE_USAGE.contains("WHEN SYSDATETIME() > LastSeen"));
-        assert!(UPDATE_USAGE.contains("UsageDate = @P4 AND Caller = @P5 AND RequestType = @P6"));
+        assert!(UPSERT_USAGE.contains("Calls = Calls + @P1"));
+        assert!(UPSERT_USAGE.contains("Symbols = Symbols + @P2"));
+        assert!(UPSERT_USAGE.contains("CostTotal = CostTotal + @P3"));
+        assert!(UPSERT_USAGE.contains("WHEN SYSDATETIME() < FirstSeen"));
+        assert!(UPSERT_USAGE.contains("WHEN SYSDATETIME() > LastSeen"));
+        assert!(UPSERT_USAGE.contains("UsageDate = @P4 AND Caller = @P5 AND RequestType = @P6"));
     }
 
     #[test]
     fn the_insert_names_every_column_a_new_ledger_row_needs() {
-        assert!(INSERT_USAGE.contains("(UsageDate, Caller, RequestType, Calls, Symbols, CostTotal"));
-        assert!(INSERT_USAGE.contains("SYSDATETIME(), SYSDATETIME()"));
+        assert!(UPSERT_USAGE.contains("(UsageDate, Caller, RequestType, Calls, Symbols, CostTotal"));
+        assert!(UPSERT_USAGE.contains("SYSDATETIME(), SYSDATETIME()"));
+    }
+
+    #[test]
+    fn the_insert_is_decided_by_the_servers_own_rowcount() {
+        // Not by a count the driver reports: `SET NOCOUNT ON` suppresses that, and a pooled
+        // connection that once ran the schema carries it. Branching on the driver's count made
+        // the ledger apply every update twice.
+        assert!(UPSERT_USAGE.contains("IF @@ROWCOUNT = 0"));
+        assert_eq!(
+            UPSERT_USAGE.matches("INSERT INTO dbo.EODHDUsage").count(),
+            1,
+            "one statement, so there is no client-side branch to get wrong"
+        );
     }
 
     #[test]

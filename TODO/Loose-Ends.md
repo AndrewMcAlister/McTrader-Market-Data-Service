@@ -150,3 +150,104 @@ spend.
 (`MDS_PROFILE_CACHE_MAX_ENTRIES`) and test it at a small bound. The rest of the guard — prune on
 insert, never memoise a miss, never memoise a failure — is already pinned.
 
+********************************
+
+## `/stats` `latest_session` names a market the caller is not trading, and a session still being written
+
+Paused mid-implementation on 2026-11-26, from `TODO/Open_Chart_Required.md` §9. The complaint was
+`latest_session 2026-11-25` while AAPL's daily rows ended 11-24. Reproduced read-only against
+`Market_Data` the same day:
+
+| | value |
+|---|---|
+| `MAX(SnapshotDate)` across all exchanges | 2026-11-26 |
+| — driven by | **one** AU row dated 26 Nov |
+| AU's own max | 2026-11-26 |
+| US's own max | 2026-11-25 |
+| AAPL.US's own last row | **2026-11-24** |
+| US rows on 2026-11-24 | 43,479 |
+| US rows on 2026-11-25 | **145** |
+
+So it is two independent lags. The top-level number is a cross-exchange maximum, so it names a venue
+the caller may not be trading at all — and one stray AU row moves it. Even per exchange, the maximum
+date is a session holding 145 of ~43,500 symbols: a pull in progress, presented as the latest
+completed session.
+
+**The shape of the fix.** `src/store/bars.rs` · `fn latest_session()` is
+`SELECT MAX(SnapshotDate) FROM dbo.DailySnapshot` with no `Exchange` predicate, and its only two
+callers (`src/bin/mmds-tool/operator.rs`, `src/bin/mmds-tool/probes.rs`) ask market-agnostic
+questions, so the per-exchange answer does **not** belong there as a new trait method. It belongs in
+`OpsRepository::stats()`, which already returns `daily_by_exchange`:
+
+1. `ExchangeBarCount` (`src/store/models.rs`) gains `latest_session: NaiveDate` and
+   `latest_session_symbols: i64` — the date, and how many symbols are actually on it.
+2. `STATS_BY_EXCHANGE_SQL` (`src/store/ops.rs`) selects `MAX(SnapshotDate)` alongside `COUNT(*)`.
+3. `exchange_count_json` (`src/api/ops.rs`) emits both, and `INTERFACE.md` §5 documents them.
+4. The top-level `latest_session` stays as it is — it is the database's newest row, which is what an
+   operator wants — but INTERFACE.md must say so plainly, because today it reads like a promise about
+   every market.
+
+**The cost question is now the loudest part of this item, and it changed on 2026-11-27.** The
+resume attempt began by measuring the statement `/stats` runs *today*, unchanged, on this database:
+
+```sql
+SELECT Exchange, COUNT(*) AS bars FROM dbo.DailySnapshot GROUP BY Exchange ORDER BY Exchange
+```
+
+It did not return in **10 minutes**. That is not a slow aggregate; `DailySnapshot` is ~2.6M rows in
+a 223 MB clustered index (the figure `sql/002_indexes.sql` measures against), and the same instance
+answered `SELECT DB_NAME(), SERVERPROPERTY('ProductVersion')` in well under a second on the same
+connection (`Market_Data`, SQL Server 17.0.1000.7). A non-returning aggregate over that table means
+**something is holding it**: a long-running transaction or a blocked session, not the query plan.
+
+So before touching this code:
+
+1. **Look at the server, not the SQL.** `sql/003_index_maintenance.sql` notes an offline rebuild of
+   `DailySnapshot` blocks readers on Standard edition — that, or a leftover EOD load, or a
+   `mmds-daily` run, is the shape of this block. `sys.dm_exec_requests` joined to
+   `sys.dm_exec_sessions`, and `sys.dm_tran_locks` on `resource_associated_entity_uri`, will say
+   which in one read. Until that is answered, no timing figure for any new `/stats` SQL is real.
+2. **Kill the orphans this diagnosis created.** Three PowerShell probes were abandoned mid-statement
+   when the tool timed them out client-side; killing the client does not stop the server-side
+   session, and one of them was that same non-aggregating `GROUP BY Exchange`. Find them as
+   `dm_exec_sessions` rows with `status = 'sleeping'` and a dead host process, or by matching the
+   text in `dm_exec_requests`, and `KILL <session_id>` them.
+   **They are not the root cause, and the order here matters for whoever picks this up:** the kill
+   happened *because* that statement hung, so the block was already there before the client died.
+   SQL Server also normally ends a session shortly after the socket closes, so several of these may
+   already be gone. Check for them, clear anything found, and then go looking for the real holder —
+   in that order, so the next probe does not blame the symptom.
+
+**Design still sound, and two facts are now settled offline** (so the next attempt need not re-derive
+them from a server):
+
+- `sql/001_schema.sql` line 127: `PK_DailySnapshot PRIMARY KEY CLUSTERED (SymbolCode, Exchange,
+  SnapshotDate)`, with the table's own comment "one row per symbol per exchange per session". So a
+  `COUNT(*)` grouped on `SnapshotDate` inside one `Exchange` **is** the symbol count for that
+  session, by the schema and not by luck. The response field is therefore `latest_session_symbols`,
+  parallel to the top-level `daily_symbols`, and it needs no `COUNT(DISTINCT …)`.
+- One statement, not two: a CTE grouping `Exchange, SnapshotDate`, then `SUM(bars_on_session) OVER
+  (PARTITION BY Exchange)` for the total and `ROW_NUMBER() … ORDER BY SnapshotDate DESC` filtered to
+  `= 1` for the newest session, returns exchange / bars / `latest_session` / `latest_session_symbols`
+  from **one** scan. Under the default READ COMMITTED isolation a *statement* reads as of one point,
+  so those four numbers cannot disagree — whereas the two-query form (max date, then count on that
+  date) can report a date that advanced mid-flight and a count for the day before it. It replaces the
+  existing `STATS_BY_EXCHANGE_SQL` rather than adding a round trip, so it is no more expensive than
+  what `/stats` already does. The plan is the same clustered scan; the added work is a hash aggregate
+  into ~3,000 (exchange, session) groups and a window sort over those groups.
+- `sql/002_indexes.sql` — if it is ever applied, `IX_DailySnapshot_Session (SnapshotDate, Exchange)`
+  makes this aggregate index-only. Worth a line in the SQL's comment, because that index is also the
+  reason this item's cost may change under the code without the code moving.
+
+Nothing here is a reason to *not* build it. It is a reason not to report a timing number until the
+blocker is named.
+
+**Precedent to follow, not reinvent:** G-21 (`fn bulk_pull_is_complete`,
+`BULK_MIN_COMPLETENESS_RATIO`) already refuses to treat a thin session as complete for `/bars/bulk`
+and records the fact in `dbo.BulkSnapshotPull`. The same reasoning applies here; the difference is
+that `/stats` only has to *report* thinness rather than gate on it, so it needs no new table.
+
+**Status:** owed. Until it lands, the guidance to callers is the one already in
+`Open_Chart_Required.md` §9: anchor a chart on the last bar a response actually returned, not on
+`latest_session`.
+

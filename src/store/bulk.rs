@@ -177,7 +177,9 @@ mod tests {
         assert_eq!(RECORD_SQL.matches("MERGE dbo.BulkSnapshotPull").count(), 1);
         assert!(RECORD_SQL.contains("WHEN MATCHED THEN UPDATE SET"));
         assert!(RECORD_SQL.contains("[RowCount] = @P3"));
-        assert!(RECORD_SQL.contains("WHEN NOT MATCHED THEN INSERT (Market, SessionDate, [RowCount]"));
+        assert!(
+            RECORD_SQL.contains("WHEN NOT MATCHED THEN INSERT (Market, SessionDate, [RowCount]")
+        );
     }
 
     #[test]

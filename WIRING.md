@@ -161,7 +161,11 @@ is harmless but it hides the fact that the guarantee lives in the service.
 
 Answers in `POST /bars`'s series shape, so one decoder serves both. `timeframe` is `5Min`,
 `15Min`, `30Min`, `1Hour` or `4Hour` (aliases `5m`…`4h`); `limit` defaults to 78 buckets.
-`fetched` names the symbols that cost 5 units each; a cache hit inside 300 s costs nothing.
+`from`/`to` are exchange-local session dates that page backwards; the response is the newest
+`limit` buckets inside them, and a window holding fewer returns all of them. A closed window is
+served from the tape once an exact pull of it is recorded, so scrolling costs nothing after the
+first page; a window at the live edge still honours the TTL. `fetched` names the symbols that cost
+5 units each; a cache hit inside 300 s costs nothing.
 
 Two differences worth wiring deliberately: **`d` is an exchange-local ISO timestamp, not a session
 date** (an intraday bar is a moment), and **`adjusted` is always `false`** with `cr: null`,

@@ -22,7 +22,7 @@ use crate::collector::CollectionProducts;
 use crate::config::Settings;
 use crate::products::{
     AtrBatchResponse, AtrRequest, BarsResponse, BulkDateKey, BulkResponse, IntradayRequest,
-    IntradayResponse, ProductError, ProfileBatch, ProfilesResponse, Products, ProductsStore,
+    IntradayResponse, ProductError, Products, ProductsStore, ProfileBatch, ProfilesResponse,
     QuotePayload, ScreenerResponse, StatsResponse,
 };
 
@@ -62,7 +62,10 @@ pub trait ProductLayer: CollectionProducts {
 
     async fn profiles(&self, request: ProfileBatch<'_>) -> Result<ProfilesResponse, ProductError>;
 
-    async fn intraday(&self, request: IntradayRequest<'_>) -> Result<IntradayResponse, ProductError>;
+    async fn intraday(
+        &self,
+        request: IntradayRequest<'_>,
+    ) -> Result<IntradayResponse, ProductError>;
 
     async fn bulk_closes(
         &self,

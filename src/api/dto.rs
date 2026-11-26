@@ -9,11 +9,11 @@ use chrono::NaiveDate;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::error::py_repr;
 use crate::domain::asset_class::AssetClass;
 use crate::domain::availability::{find_country, Country, COUNTRIES};
 use crate::domain::intraday::{Timeframe, TIMEFRAMES};
 use crate::domain::screener::{LIMIT_DEFAULT, LIMIT_MAX};
+use crate::error::py_repr;
 use crate::products::BulkDateKey;
 
 use super::errors::ApiError;
@@ -175,7 +175,10 @@ pub fn require_symbol_count(
         return Err(validation(
             location,
             "too_long",
-            &format!("List should have at most {high} items after validation, not {}", symbols.len()),
+            &format!(
+                "List should have at most {high} items after validation, not {}",
+                symbols.len()
+            ),
             json!(symbols),
         ));
     }
@@ -185,7 +188,12 @@ pub fn require_symbol_count(
 /// `POST /bars/intraday`'s timeframe, as one of the five the route serves.
 pub fn require_timeframe(raw: Option<&str>, location: &[&str]) -> Result<Timeframe, ApiError> {
     let Some(text) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
-        return Err(validation(location, "missing", "Field required", Value::Null));
+        return Err(validation(
+            location,
+            "missing",
+            "Field required",
+            Value::Null,
+        ));
     };
     Timeframe::parse(text).ok_or_else(|| {
         let expected = TIMEFRAMES
@@ -248,6 +256,51 @@ pub fn require_bulk_dates(raw: &[String]) -> Result<Vec<BulkDateKey>, ApiError> 
         ));
     }
     Ok(keys)
+}
+
+/// One optional `YYYY-MM-DD` session date, as `/bars/intraday` names its paging bounds.
+///
+/// Absent and empty both mean "unbounded on this side": a chart that has not scrolled holds
+/// neither, and a form that clears one sends `""`.
+pub fn require_session_date(
+    raw: Option<&str>,
+    location: &[&str],
+) -> Result<Option<NaiveDate>, ApiError> {
+    let Some(text) = raw.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .map(Some)
+        .map_err(|_| {
+            validation(
+                location,
+                "invalid-date",
+                "Input should be a YYYY-MM-DD date",
+                json!(text),
+            )
+        })
+}
+
+/// That the paging bounds are in the right order.
+///
+/// An inverted range is refused rather than quietly swapped: serving the window nobody asked for
+/// is worse than a refusal, because the caller cannot tell the two apart from the bars alone.
+pub fn require_ordered_window(
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+) -> Result<(), ApiError> {
+    if from.is_some_and(|from| to.is_some_and(|to| from > to)) {
+        return Err(validation(
+            &["body", "from"],
+            "invalid-date",
+            "`from` must not be after `to`",
+            json!({
+                "from": from.map(|date| date.to_string()),
+                "to": to.map(|date| date.to_string()),
+            }),
+        ));
+    }
+    Ok(())
 }
 
 /// The literal `POST /bars/bulk` accepts in place of a date.
@@ -473,6 +526,14 @@ pub struct IntradayBody {
     /// One US session of 5-minute bars when omitted.
     #[serde(default)]
     pub limit: Option<i64>,
+    /// Inclusive exchange-local session date to bound the answer. With `to`, one window; on its
+    /// own, that date through today.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Inclusive exchange-local session date to bound the answer. On its own, the newest `limit`
+    /// bars ending at that session — which is how a chart pages backwards.
+    #[serde(default)]
+    pub to: Option<String>,
     #[serde(default = "default_true")]
     pub allow_fetch: bool,
     #[serde(default)]
@@ -600,6 +661,53 @@ mod tests {
         assert!(require_limit(25).is_ok());
         assert!(require_non_negative("min_price", 0.0).is_ok());
         assert!(require_non_negative("min_price", -1.0).is_err());
+    }
+
+    #[test]
+    fn a_paging_bound_is_a_session_date_or_unbounded() {
+        let bound = |raw| require_session_date(raw, &["body", "from"]).unwrap();
+        assert_eq!(bound(None), None);
+        assert_eq!(bound(Some("")), None);
+        assert_eq!(bound(Some("   ")), None);
+        assert_eq!(
+            bound(Some("2026-11-03")),
+            Some(NaiveDate::from_ymd_opt(2026, 11, 3).unwrap())
+        );
+
+        // A chart that copies our own `as_of` back into `from` is the likeliest mistake, and the
+        // refusal has to name the field it got wrong rather than reject the whole body.
+        for wrong in [
+            "2026-11-03T10:00:00Z",
+            "03-11-2026",
+            "2026-13-01",
+            "yesterday",
+        ] {
+            let error = require_session_date(Some(wrong), &["body", "from"]).unwrap_err();
+            assert_eq!(error.status, 422, "{wrong}");
+            assert_eq!(error.body["detail"][0]["loc"], json!(["body", "from"]));
+        }
+    }
+
+    #[test]
+    fn an_inverted_paging_window_is_refused_not_swapped() {
+        let day = |day| NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        assert!(require_ordered_window(None, None).is_ok());
+        assert!(require_ordered_window(Some(day(12)), None).is_ok());
+        assert!(require_ordered_window(Some(day(3)), Some(day(3))).is_ok());
+        assert!(require_ordered_window(Some(day(3)), Some(day(12))).is_ok());
+
+        let error = require_ordered_window(Some(day(12)), Some(day(3))).unwrap_err();
+        assert_eq!(error.status, 422);
+        assert_eq!(error.body["detail"][0]["loc"], json!(["body", "from"]));
+        assert_eq!(
+            error.body["detail"][0]["msg"],
+            "`from` must not be after `to`"
+        );
+        // Both bounds are echoed, because the caller's mistake is the pair, not one of them.
+        assert_eq!(
+            error.body["detail"][0]["input"],
+            json!({ "from": "2026-11-12", "to": "2026-11-03" })
+        );
     }
 
     #[test]

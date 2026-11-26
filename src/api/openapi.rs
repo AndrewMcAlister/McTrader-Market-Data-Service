@@ -322,7 +322,7 @@ pub fn document() -> Value {
                     "tags": ["market data"],
                     "summary": "5-minute bars and their 15m/30m/1h/4h aggregates",
                     "operationId": "post_intraday_bars_intraday_post",
-                    "description": "Every timeframe is derived from the same native 5-minute tape, anchored to the exchange's local session: a 4-hour bucket resets at each session's first bar and never straddles the overnight gap. `d` is an exchange-local ISO timestamp, not a session date. A cache hit inside MDS_INTRADAY_TTL_SECONDS (300 s) costs no vendor units; a fetch bills 5 per symbol and is named in `fetched`.",
+                    "description": "Every timeframe is derived from the same native 5-minute tape, anchored to the exchange's local session: a 4-hour bucket resets at each session's first bar and never straddles the overnight gap. `d` is an exchange-local ISO timestamp, not a session date. A cache hit inside MDS_INTRADAY_TTL_SECONDS (300 s) costs no vendor units; a fetch bills 5 per symbol and is named in `fetched`. A window whose sessions have all closed is served from the tape once an exact pull of it is recorded, however old it is; a window reaching today still honours the TTL. A window holding fewer than `limit` buckets returns all of them.",
                     "requestBody": {"required": true, "content": {"application/json": {
                         "schema": {"$ref": "#/components/schemas/IntradayRequest"},
                         "examples": {
@@ -531,9 +531,13 @@ pub fn document() -> Value {
                                       "example": "4Hour",
                                       "description": "5Min, 15Min, 30Min, 1Hour or 4Hour, case-insensitively. Every frame is derived from the same native 5-minute tape, anchored to the exchange's local session."},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 78, "example": 48,
-                                  "description": "Buckets to return, newest first after the session anchor. The default is one US session of 5-minute bars."},
+                                  "description": "Most buckets to return, newest first after the session anchor; a window holding fewer returns all of them. The default is one US session of 5-minute bars."},
                         "allow_fetch": {"type": "boolean", "default": true, "example": true,
                                         "description": "false serves the owned 5-minute tape only and never calls a vendor."},
+                        "from": {"type": "string", "format": "date", "example": "2026-11-03",
+                                 "description": "Oldest session date to return, inclusive, in the exchange's own zone. Absent means the start of the span an unbounded request would read, capped so the window stays inside the vendor's 600-day depth. A narrow window costs nothing on a later request once its exact pull is recorded."},
+                        "to": {"type": "string", "format": "date", "example": "2026-11-03",
+                               "description": "Newest session date to return, inclusive, in the exchange's own zone. Absent means today at the exchange. A window whose sessions have all closed is served from the tape once an exact pull of it is recorded, however old it is."},
                         "country_code": country_schema(),
                         "exchange": exchange_schema()
                     },

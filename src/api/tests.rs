@@ -23,8 +23,8 @@ use crate::config::{NoKeyring, Settings};
 use crate::error::MarketDataError;
 use crate::products::{
     AtrBatchResponse, AtrRequest, BarsResponse, BulkDateKey, BulkResponse, BulkSnapshotStats,
-    IntradayRequest, IntradayResponse, PricesResponse, ProductError, ProfileBatch, ProfilesResponse,
-    QuotePayload, ScreenerResponse, StatsResponse,
+    IntradayRequest, IntradayResponse, PricesResponse, ProductError, ProfileBatch,
+    ProfilesResponse, QuotePayload, ScreenerResponse, StatsResponse,
 };
 use crate::schedule::{MarketRun, MarketRunner, RefreshScheduler, SessionSchedule, MARKETS};
 use crate::secrets::{CredentialBackend, EodhdKeyStore, KeyringFailure};
@@ -346,15 +346,20 @@ impl ProductLayer for FakeProducts {
         })
     }
 
-    async fn intraday(&self, request: IntradayRequest<'_>) -> Result<IntradayResponse, ProductError> {
+    async fn intraday(
+        &self,
+        request: IntradayRequest<'_>,
+    ) -> Result<IntradayResponse, ProductError> {
         self.record(format!(
-            "intraday:{:?}:{}:{}:{}:{:?}:{:?}",
+            "intraday:{:?}:{}:{}:{}:{:?}:{:?}:{:?}:{:?}",
             request.symbols,
             request.timeframe,
             request.limit,
             request.allow_fetch,
             request.exchange,
-            request.country_code
+            request.country_code,
+            request.from,
+            request.to
         ));
         if let Some(error) = self.take_failure() {
             return Err(error);
@@ -735,7 +740,10 @@ async fn an_absent_asset_class_is_still_shares_and_changes_nothing() {
     let state = state(Some(products.clone()));
     for request in [
         get("/price/TSLA?country_code=US"),
-        post_json("/prices", json!({"symbols": ["TSLA"], "country_code": "US"})),
+        post_json(
+            "/prices",
+            json!({"symbols": ["TSLA"], "country_code": "US"}),
+        ),
         post_json("/atr", json!({"symbols": ["TSLA"], "country_code": "US"})),
         post_json("/bars", json!({"symbols": ["TSLA"], "country_code": "US"})),
     ] {
@@ -743,7 +751,10 @@ async fn an_absent_asset_class_is_still_shares_and_changes_nothing() {
         assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
     }
     for call in products.calls() {
-        assert!(call.contains(":None:"), "an absent class must stay None: {call}");
+        assert!(
+            call.contains(":None:"),
+            "an absent class must stay None: {call}"
+        );
     }
 }
 
@@ -783,7 +794,10 @@ async fn an_unknown_asset_class_is_a_422_naming_the_vocabulary_on_every_route() 
     let products = FakeProducts::ok();
     let state = state(Some(products.clone()));
     let requests = [
-        (get("/price/TSLA?country_code=US&asset_class=warrants"), "query"),
+        (
+            get("/price/TSLA?country_code=US&asset_class=warrants"),
+            "query",
+        ),
         (
             post_json(
                 "/prices",
@@ -826,7 +840,10 @@ async fn a_screen_without_a_country_is_refused_before_the_product_layer() {
     let products = FakeProducts::ok();
     let reply = call(
         &state(Some(products.clone())),
-        post_json("/screener", json!({"filters": [["adjusted_close", ">", 1]]})),
+        post_json(
+            "/screener",
+            json!({"filters": [["adjusted_close", ">", 1]]}),
+        ),
     )
     .await;
     assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -867,9 +884,18 @@ async fn the_screener_bounds_are_enforced_before_the_product_layer() {
     let products = FakeProducts::ok();
     let state = state(Some(products.clone()));
     let cases = [
-        (json!({"country_code": "US", "limit": 501}), json!(["body", "limit"])),
-        (json!({"country_code": "US", "limit": 0}), json!(["body", "limit"])),
-        (json!({"country_code": "US", "offset": -1}), json!(["body", "offset"])),
+        (
+            json!({"country_code": "US", "limit": 501}),
+            json!(["body", "limit"]),
+        ),
+        (
+            json!({"country_code": "US", "limit": 0}),
+            json!(["body", "limit"]),
+        ),
+        (
+            json!({"country_code": "US", "offset": -1}),
+            json!(["body", "offset"]),
+        ),
     ];
     for (body, location) in cases {
         let reply = call(&state, post_json("/screener", body)).await;
@@ -893,7 +919,10 @@ async fn a_vendor_rejection_keeps_the_422_vendor_rejected_shape() {
     .await;
     assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(reply.body["error"], "vendor-rejected");
-    assert!(reply.body["detail"].as_str().unwrap().contains("market_cap"));
+    assert!(reply.body["detail"]
+        .as_str()
+        .unwrap()
+        .contains("market_cap"));
 }
 
 #[tokio::test]
@@ -901,7 +930,10 @@ async fn a_missing_product_layer_is_a_503_for_both_vendor_routes() {
     let state = state(None);
     for (path, body) in [
         ("/screener", json!({"country_code": "US"})),
-        ("/profile", json!({"symbols": ["WDS"], "country_code": "AU"})),
+        (
+            "/profile",
+            json!({"symbols": ["WDS"], "country_code": "AU"}),
+        ),
         (
             "/bars/intraday",
             json!({"symbols": ["TTD"], "timeframe": "5Min", "country_code": "US"}),
@@ -961,14 +993,14 @@ async fn an_intraday_request_needs_a_timeframe_and_a_country() {
 
     let reply = call(
         &state,
-        post_json("/bars/intraday", json!({"symbols": ["TTD"], "country_code": "US"})),
+        post_json(
+            "/bars/intraday",
+            json!({"symbols": ["TTD"], "country_code": "US"}),
+        ),
     )
     .await;
     assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        reply.body["detail"][0]["loc"],
-        json!(["body", "timeframe"])
-    );
+    assert_eq!(reply.body["detail"][0]["loc"], json!(["body", "timeframe"]));
 
     let reply = call(
         &state,
@@ -999,8 +1031,66 @@ async fn an_intraday_request_defaults_to_one_session_and_reaches_the_product_lay
     assert_eq!(reply.body["provider"], "cache");
     assert_eq!(
         products.calls(),
-        vec!["intraday:[\"TTD\"]:4Hour:78:true:None:Some(\"US\")"]
+        vec!["intraday:[\"TTD\"]:4Hour:78:true:None:Some(\"US\"):None:None"]
     );
+}
+
+#[tokio::test]
+async fn an_intraday_window_is_parsed_and_reaches_the_product_layer() {
+    let products = FakeProducts::ok();
+    let reply = call(
+        &state(Some(products.clone())),
+        post_json(
+            "/bars/intraday",
+            json!({
+                "symbols": ["TTD"],
+                "timeframe": "5m",
+                "country_code": "US",
+                "from": "2026-11-03",
+                "to": "2026-11-03",
+            }),
+        ),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert_eq!(
+        products.calls(),
+        vec!["intraday:[\"TTD\"]:5Min:78:true:None:Some(\"US\"):Some(2026-11-03):Some(2026-11-03)"]
+    );
+}
+
+#[tokio::test]
+async fn an_intraday_window_must_be_two_dates_in_order() {
+    let products = FakeProducts::ok();
+    let state = state(Some(products.clone()));
+
+    for (body, field) in [
+        (
+            json!({"symbols": ["TTD"], "timeframe": "5m", "country_code": "US", "from": "03-11-2026"}),
+            "from",
+        ),
+        (
+            json!({"symbols": ["TTD"], "timeframe": "5m", "country_code": "US", "to": "2026-13-40"}),
+            "to",
+        ),
+        (
+            json!({
+                "symbols": ["TTD"],
+                "timeframe": "5m",
+                "country_code": "US",
+                "from": "2026-11-04",
+                "to": "2026-11-03",
+            }),
+            "from",
+        ),
+    ] {
+        let reply = call(&state, post_json("/bars/intraday", body)).await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(reply.body["detail"][0]["loc"], json!(["body", field]));
+        assert_eq!(reply.body["detail"][0]["type"], "invalid-date");
+    }
+    assert!(products.calls().is_empty());
 }
 
 #[tokio::test]

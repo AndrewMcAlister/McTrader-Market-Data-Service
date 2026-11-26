@@ -6,18 +6,20 @@
 //!
 //! Writes are a single `MERGE` over a parameter-bounded `VALUES` block, keyed
 //! `(Exchange, SymbolCode, TsUtc)`, so a refetch of the same session updates in place rather
-//! than duplicating. The read is a newest-N-then-ascending query, because the endpoint always
-//! wants the tail of the series in timestamp order.
+//! than duplicating. The read is a newest-N-then-ascending query, because the endpoint wants the
+//! tail of the series in timestamp order — and when it names a window of sessions, that tail is
+//! taken from inside the window rather than from the end of the tape.
 
 use async_trait::async_trait;
-use chrono::NaiveDateTime;
+use chrono::{NaiveDate, NaiveDateTime};
 
 use super::connection::SqlServerStore;
 use super::error::StoreError;
 use super::keys::required_exchange_key;
-use super::models::{IntradayBarWrite, StoredIntradayBar};
+use super::models::{IntradayBarWrite, StoredIntradayBar, UtcSpan};
 use super::query::{
-    boolean, decimal, execute, integer, query_rows, required_text, timestamp, SqlParam,
+    boolean, decimal, execute, integer, query_rows, required_integer, required_text, timestamp,
+    SqlParam,
 };
 use super::sql::{rows_per_statement, values_rows};
 
@@ -27,22 +29,95 @@ const INTRADAY_PARAMS_PER_ROW: usize = 9;
 /// The source recorded on rows this endpoint writes.
 pub const INTRADAY_SOURCE: &str = "eodhd";
 
+/// One completed vendor pull for a paging window.
+///
+/// `rows` is how many native 5m bars the pull returned. Zero is a fact, not a miss: a closed
+/// session with no bars (a holiday, or a symbol that did not trade) is answered and remembered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntradayWindowPull {
+    pub rows: i64,
+    pub pulled_at: NaiveDateTime,
+}
+
 /// Reads and writes the owned intraday tape.
 #[async_trait]
 pub trait IntradayRepository: Send + Sync {
     /// The newest `limit` native 5m rows for one series, oldest first.
+    ///
+    /// `span` bounds the search to one window of sessions before the newest-`limit` tail is
+    /// taken. Without it the tail is the end of the tape, which is the wrong end for a caller
+    /// paging backwards through history.
     async fn get_intraday_bars(
         &self,
         exchange: &str,
         symbol: &str,
         limit: i64,
+        span: Option<UtcSpan>,
     ) -> Result<Vec<StoredIntradayBar>, StoreError>;
 
     async fn upsert_intraday(&self, rows: Vec<IntradayBarWrite>) -> Result<usize, StoreError>;
 
     /// Delete every row older than `before`, returning how many went.
     async fn prune_intraday(&self, before: NaiveDateTime) -> Result<usize, StoreError>;
+
+    /// The completed pull for `(exchange, symbol, from, to)`, if one was recorded.
+    ///
+    /// The bar count alone cannot answer whether a window is cacheable: a window narrower than
+    /// `limit` holds fewer buckets than were asked for even when the tape already has every bar
+    /// it will ever have. This marker is the missing fact — "the vendor was asked for this exact
+    /// window and answered".
+    async fn intraday_window_pull(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<Option<IntradayWindowPull>, StoreError>;
+
+    /// Record a completed vendor pull for `(exchange, symbol, from, to)`.
+    ///
+    /// Written after the bars are upserted. A pull that answered with no bars is recorded too:
+    /// re-asking for a closed holiday window on every scroll would bill for the same emptiness.
+    async fn record_intraday_window_pull(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        from: NaiveDate,
+        to: NaiveDate,
+        rows: i64,
+        provider: &str,
+    ) -> Result<(), StoreError>;
+
+    /// Delete pull markers whose window begins at or before `before`, returning how many went.
+    ///
+    /// Called with the tape's retention edge. A marker whose window starts before that edge can
+    /// no longer be trusted: the rows the pull wrote may already have been pruned, so serving the
+    /// remainder as a covered window would turn "history we own" into "history we lost".
+    async fn prune_intraday_window_pulls(&self, before: NaiveDate) -> Result<usize, StoreError>;
 }
+
+/// The marker for one exact paging window. Exact match, not containment: a pull is evidence for
+/// the window it was asked for, and a wider pull proves nothing about a narrower window the
+/// vendor may not have had rows for.
+const WINDOW_PULL_SQL: &str = "\
+SELECT BarCount, PulledUtc FROM dbo.IntradayWindowPull \
+ WHERE Exchange = @P1 AND SymbolCode = @P2 AND FromDate = @P3 AND ToDate = @P4";
+
+/// Insert-or-update one marker. A re-pull of the same window updates the count it recorded.
+const RECORD_WINDOW_PULL_SQL: &str = "\
+MERGE dbo.IntradayWindowPull AS target \
+USING (SELECT @P1 AS Exchange, @P2 AS SymbolCode, @P3 AS FromDate, @P4 AS ToDate) AS source \
+    ON target.Exchange = source.Exchange AND target.SymbolCode = source.SymbolCode \
+   AND target.FromDate = source.FromDate AND target.ToDate = source.ToDate \
+WHEN MATCHED THEN UPDATE SET \
+    BarCount = @P5, Provider = @P6, PulledUtc = SYSUTCDATETIME() \
+WHEN NOT MATCHED THEN INSERT (Exchange, SymbolCode, FromDate, ToDate, BarCount, Provider) \
+    VALUES (@P1, @P2, @P3, @P4, @P5, @P6);";
+
+/// A marker is only sound while the window it covers is entirely inside the tape's retention.
+/// `FromDate <= @P1` deliberately takes the boundary: a window that begins on the cutoff may
+/// already have lost its first rows, and a refetch is the safe direction.
+const PRUNE_WINDOW_PULLS_SQL: &str = "DELETE FROM dbo.IntradayWindowPull WHERE FromDate <= @P1";
 
 #[async_trait]
 impl IntradayRepository for SqlServerStore {
@@ -51,6 +126,7 @@ impl IntradayRepository for SqlServerStore {
         exchange: &str,
         symbol: &str,
         limit: i64,
+        span: Option<UtcSpan>,
     ) -> Result<Vec<StoredIntradayBar>, StoreError> {
         let limit = limit.max(0);
         if limit == 0 {
@@ -58,16 +134,16 @@ impl IntradayRepository for SqlServerStore {
         }
         let exchange = required_exchange_key(Some(exchange))?;
         let mut client = self.connection().await?;
-        let rows = query_rows(
-            &mut client,
-            INTRADAY_READ_SQL,
-            &[
-                SqlParam::text(&exchange),
-                SqlParam::text(symbol.trim().to_uppercase()),
-                SqlParam::integer(limit),
-            ],
-        )
-        .await?;
+        let mut params = vec![
+            SqlParam::text(&exchange),
+            SqlParam::text(symbol.trim().to_uppercase()),
+            SqlParam::integer(limit),
+        ];
+        if let Some(span) = span {
+            params.push(SqlParam::timestamp(span.from));
+            params.push(SqlParam::timestamp(span.to));
+        }
+        let rows = query_rows(&mut client, &intraday_read_sql(span.is_some()), &params).await?;
         rows.iter()
             .map(|row| {
                 Ok(StoredIntradayBar {
@@ -117,25 +193,110 @@ impl IntradayRepository for SqlServerStore {
             &[SqlParam::timestamp(before)],
         )
         .await?;
+        usize::try_from(deleted)
+            .map_err(|_| StoreError::database("the intraday prune reported a negative row count"))
+    }
+
+    async fn intraday_window_pull(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<Option<IntradayWindowPull>, StoreError> {
+        let exchange = required_exchange_key(Some(exchange))?;
+        let mut client = self.connection().await?;
+        let rows = query_rows(
+            &mut client,
+            WINDOW_PULL_SQL,
+            &[
+                SqlParam::text(&exchange),
+                SqlParam::text(symbol.trim().to_uppercase()),
+                SqlParam::date(from),
+                SqlParam::date(to),
+            ],
+        )
+        .await?;
+        match rows.first() {
+            Some(row) => Ok(Some(IntradayWindowPull {
+                rows: required_integer(row, 0, "BarCount")?,
+                pulled_at: timestamp(row, 1)?
+                    .ok_or_else(|| StoreError::database("PulledUtc was NULL"))?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    async fn record_intraday_window_pull(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        from: NaiveDate,
+        to: NaiveDate,
+        rows: i64,
+        provider: &str,
+    ) -> Result<(), StoreError> {
+        let exchange = required_exchange_key(Some(exchange))?;
+        let mut client = self.connection().await?;
+        execute(
+            &mut client,
+            RECORD_WINDOW_PULL_SQL,
+            &[
+                SqlParam::text(&exchange),
+                SqlParam::text(symbol.trim().to_uppercase()),
+                SqlParam::date(from),
+                SqlParam::date(to),
+                SqlParam::integer(rows),
+                SqlParam::text(provider),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn prune_intraday_window_pulls(&self, before: NaiveDate) -> Result<usize, StoreError> {
+        let mut client = self.connection().await?;
+        let deleted = execute(
+            &mut client,
+            PRUNE_WINDOW_PULLS_SQL,
+            &[SqlParam::date(before)],
+        )
+        .await?;
         usize::try_from(deleted).map_err(|_| {
-            StoreError::database("the intraday prune reported a negative row count")
+            StoreError::database("the intraday window-pull prune reported a negative row count")
         })
     }
 }
 
 /// The tail of one series, ascending. `rn` is chosen descending so the newest rows survive the
 /// bound; the outer sort restores chronological order for the reader.
-const INTRADAY_READ_SQL: &str = "\
-SELECT SymbolCode, Exchange, TsUtc, [Open], [High], [Low], [Close], Volume, Adjusted, FetchedUtc
-  FROM (
-      SELECT SymbolCode, Exchange, TsUtc, [Open], [High], [Low], [Close], Volume, Adjusted,
-             FetchedUtc,
-             ROW_NUMBER() OVER (ORDER BY TsUtc DESC) AS rn
-        FROM dbo.IntradayBar5Min
-       WHERE Exchange = @P1 AND SymbolCode = @P2
-  ) ranked
- WHERE rn <= @P3
- ORDER BY TsUtc";
+///
+/// `span` narrows the read to one window of sessions. Without it the answer is the newest `limit`
+/// rows the tape holds, which is what a request for "the latest" wants — but it is not what a
+/// chart paging backwards wants, because the rows it is looking for are never the newest ones.
+/// The bound is half-open, `[from, to)`, so the caller's last session is included by ending the
+/// span at the midnight after it.
+fn intraday_read_sql(spanned: bool) -> String {
+    let bounds = if spanned {
+        " AND TsUtc >= @P4 AND TsUtc < @P5"
+    } else {
+        ""
+    };
+    // One template for both shapes, so the column list cannot drift between them.
+    format!(
+        "SELECT SymbolCode, Exchange, TsUtc, [Open], [High], [Low], [Close], Volume, \
+         Adjusted, FetchedUtc \
+          FROM ( \
+              SELECT SymbolCode, Exchange, TsUtc, [Open], [High], [Low], [Close], Volume, \
+                     Adjusted, FetchedUtc, \
+                     ROW_NUMBER() OVER (ORDER BY TsUtc DESC) AS rn \
+                FROM dbo.IntradayBar5Min \
+               WHERE Exchange = @P1 AND SymbolCode = @P2{bounds} \
+          ) ranked \
+         WHERE rn <= @P3 \
+         ORDER BY TsUtc"
+    )
+}
 
 /// One row's nine parameters, in the column order [`merge_intraday_sql`] states.
 fn intraday_params(row: &IntradayBarWrite) -> Result<Vec<SqlParam>, StoreError> {
@@ -235,8 +396,67 @@ mod tests {
 
     #[test]
     fn the_read_takes_the_newest_rows_and_returns_them_ascending() {
-        assert!(INTRADAY_READ_SQL.contains("ORDER BY TsUtc DESC"));
-        assert!(INTRADAY_READ_SQL.contains("WHERE rn <= @P3"));
-        assert!(INTRADAY_READ_SQL.trim_end().ends_with("ORDER BY TsUtc"));
+        let sql = intraday_read_sql(false);
+        assert!(sql.contains("ORDER BY TsUtc DESC"));
+        assert!(sql.contains("WHERE rn <= @P3"));
+        assert!(sql.trim_end().ends_with("ORDER BY TsUtc"));
+        // Unbounded means exactly that: no date predicate, so the tail is the end of the tape.
+        assert!(!sql.contains("TsUtc >="));
+    }
+
+    #[test]
+    fn a_bounded_read_narrows_the_tape_before_it_takes_the_tail() {
+        let sql = intraday_read_sql(true);
+        // Half-open, so the caller's last session is inside by ending at the midnight after it.
+        assert!(sql.contains("AND TsUtc >= @P4 AND TsUtc < @P5"));
+        // The bound goes inside the ranked block, not outside it: applied after `rn` it would
+        // filter the newest rows of the whole tape instead of finding the window's own tail.
+        let bounds = sql.find("TsUtc >= @P4").expect("the window bounds");
+        let ranked = sql.find(") ranked").expect("the ranked block");
+        assert!(bounds < ranked, "{sql}");
+        // Same columns and same tail rule as the unbounded read, so the two cannot drift.
+        assert!(sql.contains("WHERE rn <= @P3"));
+        assert!(sql.trim_end().ends_with("ORDER BY TsUtc"));
+    }
+
+    #[test]
+    fn a_window_pull_is_exact_and_carries_its_completion_time() {
+        assert!(WINDOW_PULL_SQL.contains("Exchange = @P1"));
+        assert!(WINDOW_PULL_SQL.contains("SymbolCode = @P2"));
+        assert!(WINDOW_PULL_SQL.contains("FromDate = @P3"));
+        assert!(WINDOW_PULL_SQL.contains("ToDate = @P4"));
+        assert!(WINDOW_PULL_SQL.contains("BarCount"));
+        assert!(WINDOW_PULL_SQL.contains("PulledUtc"));
+        // No `<=`/`BETWEEN`: a pull is evidence for the window it was asked for, not for a
+        // narrower one inside it.
+        assert!(!WINDOW_PULL_SQL.contains("<="));
+        assert!(!WINDOW_PULL_SQL.contains("BETWEEN"));
+    }
+
+    #[test]
+    fn a_window_pull_is_upserted_on_the_same_four_part_key() {
+        assert!(RECORD_WINDOW_PULL_SQL.contains("MERGE dbo.IntradayWindowPull AS target"));
+        for key in ["Exchange", "SymbolCode", "FromDate", "ToDate"] {
+            assert!(
+                RECORD_WINDOW_PULL_SQL.contains(&format!("target.{key} = source.{key}")),
+                "{key}"
+            );
+        }
+        assert!(RECORD_WINDOW_PULL_SQL.contains("BarCount = @P5"));
+        assert!(RECORD_WINDOW_PULL_SQL.contains("PulledUtc = SYSUTCDATETIME()"));
+        // Six parameters, each used by both the UPDATE and the INSERT branch of the
+        // MERGE; a seventh would be a parameter the call does not bind.
+        for n in 1..=6 {
+            assert!(RECORD_WINDOW_PULL_SQL.contains(&format!("@P{n}")), "@P{n}");
+        }
+        assert!(!RECORD_WINDOW_PULL_SQL.contains("@P7"));
+    }
+
+    #[test]
+    fn windows_that_begin_at_or_before_the_retention_edge_are_pruned() {
+        assert_eq!(
+            PRUNE_WINDOW_PULLS_SQL,
+            "DELETE FROM dbo.IntradayWindowPull WHERE FromDate <= @P1"
+        );
     }
 }

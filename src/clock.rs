@@ -601,7 +601,7 @@ fn skip_weekend(mut date: NaiveDate) -> NaiveDate {
 /// A wall-clock time on a date in a zone, choosing the earlier instant when the hour repeats
 /// and degrading to the UTC interpretation for a wall time a DST jump skipped. The exchanges in
 /// the reference open at 09:30 and 10:00, neither of which is ever skipped.
-fn local_at(date: NaiveDate, time: NaiveTime, zone: Tz) -> DateTime<Tz> {
+pub(crate) fn local_at(date: NaiveDate, time: NaiveTime, zone: Tz) -> DateTime<Tz> {
     let naive = date.and_time(time);
     match zone.from_local_datetime(&naive) {
         LocalResult::Single(value) => value,

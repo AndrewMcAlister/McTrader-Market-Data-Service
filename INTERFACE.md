@@ -137,7 +137,10 @@ optional and must agree with it; a disagreement — or a symbol suffix that cont
 
 `bid`/`ask` are always `null` — the vendor has no quote side.
 `age_seconds` is our cache age; `as_of_age_seconds` is the vendor's observation age, which can be
-hours. Gate freshness on `age_seconds`.
+hours. Gate freshness on `age_seconds`. Neither is ever negative: both are floored at `0.0`,
+because the vendor's own `timestamp` can run slightly ahead of this clock and a negative age is
+unanswerable for a caller that gates on it. `as_of` itself is the vendor's untouched stamp, so the
+raw observation is still there for anyone who wants it.
 
 ---
 
@@ -345,10 +348,12 @@ at `AU` is a different instrument from `AAPL` at `US`. An exchange with a short 
 |---|---|---|
 | `symbols` | **required** | one or more; one request is one market |
 | `timeframe` | **required** | `5Min`, `15Min`, `30Min`, `1Hour`, `4Hour`, or `5m`/`15m`/`30m`/`1h`/`4h`. Case-insensitive. `1Day`/`1Week` are not intraday — use `POST /bars` |
-| `limit` | `78` | buckets to return, 1..500. The default is one US session of 5-minute bars |
+| `limit` | `78` | most buckets to return, 1..500; a window holding fewer returns all of them. The default is one US session of 5-minute bars |
 | `allow_fetch` | `true` | `false` serves the owned tape only and never calls a vendor |
 | `country_code` | **required** | `US` or `AU` (§Choosing the market) |
 | `exchange` | none | optional second spelling; must agree with `country_code` |
+| `from` | none | oldest **session date** to return, inclusive — see paging below |
+| `to` | none | newest **session date** to return, inclusive — see paging below |
 
 **200 response**
 
@@ -388,14 +393,46 @@ a 4-hour bar is stable across requests and never straddles the overnight gap —
 from an arbitrary `now - window_days` start, where the same candle changes shape as the clock
 advances.
 
-The tape lives in the service's own table (`IntradayBar5Min`, native 5-minute rows only) and is
-refreshed when it is older than `MDS_INTRADAY_TTL_SECONDS` (300) or cannot supply `limit`
-buckets. Rows older than `MDS_INTRADAY_RETENTION_DAYS` (30) are pruned.
+**Paging back through history — `from` and `to`.** `limit` on its own answers the *newest*
+`limit` buckets, so a chart that scrolls by asking again dead-ends: every older request answers
+with the same newest bars. Naming a session date anchors the request instead. Both ends are
+`YYYY-MM-DD` **in the exchange's own zone** and both are **inclusive**, and the window is always
+closed — `to` defaults to today at the exchange, `from` to `to` minus the span an unbounded
+request would have read, capped so the inclusive window stays inside the vendor's 600-day depth.
+So `{"from": "2026-11-03", "to": "2026-11-03"}` is that one session, and `{"from": "2026-11-03"}`
+runs from 3 Nov up to today. Anything that is not a bare date — a
+timestamp copied back from `as_of`, or `03-11-2026` — is a 422 naming the field, and `from` after
+`to` is refused rather than quietly swapped, because the caller could not tell the two apart from
+the bars alone.
 
-**Errors:** 400 `no-symbols`, `bad-limit`, `unknown-exchange`, `exchange-conflict`,
-`mixed-exchanges`; 422 FastAPI-shaped for a missing/unknown `timeframe`, a `limit` outside 1..500,
-or a missing/unknown `country_code`; 502 vendor; 503 `vendor-unavailable` (no key),
-`database-unavailable`, `database-busy`.
+A windowed request reads and fetches only its own window. **A window whose sessions have all
+closed is served from the tape however long ago it was fetched, provided the tape records a
+completed pull of that exact window** — settled history cannot change, so scrolling back through
+a month never re-bills it. The marker matters because a window narrower than `limit` holds fewer
+buckets than were asked for even after a complete pull; without it, "fewer buckets than `limit`"
+would be indistinguishable from "never fetched", and a window nobody had pulled would be served
+as empty. A window that includes today refreshes every `MDS_INTRADAY_TTL_SECONDS` as before.
+
+The response is the newest `limit` buckets **inside the window**. A window holding fewer buckets
+returns all of them: `limit` is a cap, not a promise.
+
+One reach limit to plan around: the tape holds `MDS_INTRADAY_RETENTION_DAYS` (30) of rows, while
+the vendor's 5-minute depth is 600 days. Paging past the retention still answers correctly, but
+what it fetches is pruned on the way out, so nothing is kept and every scroll of that window is
+billed again. A window that begins at or before the retention edge is never marked complete, and
+existing markers there are deleted with the tape, so a pruned window cannot be served as whole.
+Page back to within retention for a window that sticks.
+
+The tape lives in the service's own table (`IntradayBar5Min`, native 5-minute rows only) and is
+refreshed when it is older than `MDS_INTRADAY_TTL_SECONDS` (300) or cannot supply a complete
+answer for the window. Rows older than `MDS_INTRADAY_RETENTION_DAYS` (30) are pruned, and the
+`IntradayWindowPull` markers are pruned at the same edge.
+
+**Errors:** 400 `no-symbols`, `bad-limit`, `bad-window` (a `from` after the implied `to`, which is
+today when `to` is omitted), `unknown-exchange`, `exchange-conflict`, `mixed-exchanges`; 422
+FastAPI-shaped for a missing/unknown `timeframe`, a `limit` outside 1..500, a `from`/`to` that is not
+`YYYY-MM-DD` or a `from` after an explicit `to`, or a missing/unknown `country_code`; 502 vendor;
+503 `vendor-unavailable` (no key), `database-unavailable`, `database-busy`.
 
 ---
 

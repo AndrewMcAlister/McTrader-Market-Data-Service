@@ -18,7 +18,7 @@ use chrono::Duration;
 use common::{
     bulk_quotes, date, pinned_clock, products as build_products, FakeProvider, FakeStore, TestClock,
 };
-use mmds::clock::Clock;
+use mmds::clock::{iso_naive, Clock};
 use mmds::domain::sessions::latest_completed_session;
 use mmds::error::MarketDataError;
 use mmds::presence::Presence;
@@ -215,6 +215,116 @@ async fn the_bulk_snapshot_is_reused_inside_its_own_lifetime() {
     assert_eq!(provider.whole_market_calls(), 1);
     assert_eq!(result.count, 150);
     assert_eq!(store.price_writes(), 300);
+}
+
+// ---------------------------------------------------------------------------
+// Every age in a payload is measured against one instant, and none of them goes negative.
+//
+// A quote response used to read the clock more than once. On the bulk route the snapshot was
+// rendered at one instant and the live rows bolted onto it were stamped at a later one, so every
+// live row reported an age about one database round trip NEGATIVE - -0.367s as seen in production.
+// A vendor timestamp from slightly ahead of our own clock does the same to `as_of_age_seconds` on
+// a single-symbol read, and no amount of single-reading prevents that one: the skew is theirs.
+//
+// So the rule is two-part. One clock read per request, threaded through stamping and rendering,
+// which makes the ages in a payload mutually comparable and reproducible. And ages floored at
+// zero at the boundary, because "we have not yet reached the instant this row claims" is a fact
+// about a clock, not a duration a chart can draw.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_live_row_in_a_bulk_response_is_never_younger_than_the_instant_it_was_measured_at() {
+    // The -0.367 mechanism exactly: the request read the clock, then the whole-market feed and
+    // the cache write each took time, and the rows were stamped with a later read than the one
+    // the response measured ages against.
+    let (products, provider, _, clock) = setup().await;
+    provider.set_whole_market(bulk_quotes(300));
+    provider.delay_quote_by(&clock, 4);
+    let started = clock.now_utc().naive_utc();
+
+    let wanted: Vec<String> = (0..150).map(|index| format!("SYM{index:04}")).collect();
+    let result = products
+        .prices(&wanted, None, None, None, None)
+        .await
+        .unwrap();
+
+    assert_eq!(result.route, "bulk");
+    assert_eq!(result.count, 150);
+    for (symbol, quote) in &result.quotes {
+        assert_eq!(
+            quote.age_seconds,
+            Some(0.0),
+            "{symbol} was stamped after the instant this response measured it"
+        );
+        // The stamp itself, not merely the age derived from it: a row stamped when the vendor
+        // answered rather than when we asked is a row that outlives its TTL by the round trip.
+        assert_eq!(
+            quote.fetched_at.as_deref(),
+            Some(iso_naive(started).as_str()),
+            "{symbol} was stamped on the far side of the fetch"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_vendor_timestamp_from_ahead_of_our_clock_reports_zero_age_rather_than_time_travel() {
+    let (products, provider, _, clock) = setup().await;
+    let ahead = clock.now_utc().naive_utc() + Duration::seconds(1);
+    provider.set_as_of(ahead);
+
+    let quote = products
+        .price("AAPL", None, None, None, None)
+        .await
+        .unwrap();
+
+    // The vendor's own stamp is passed through untouched - it is its claim, not our measurement.
+    assert_eq!(quote.as_of.as_deref(), Some(iso_naive(ahead).as_str()));
+    // But an age measured against it cannot read as having happened in the future.
+    assert_eq!(quote.age_seconds, Some(0.0));
+    assert_eq!(quote.as_of_age_seconds, Some(0.0));
+}
+
+#[tokio::test]
+async fn flooring_negative_ages_leaves_a_genuinely_old_observation_old() {
+    // The floor is at the instant the request read the clock, not a blanket zero.
+    let (products, provider, _, clock) = setup().await;
+    provider.set_as_of(clock.now_utc().naive_utc() - Duration::seconds(90));
+
+    let quote = products
+        .price("AAPL", None, None, None, None)
+        .await
+        .unwrap();
+
+    assert_eq!(quote.as_of_age_seconds, Some(90.0));
+    // Written this instant, so the row itself is not old even though the observation is.
+    assert_eq!(quote.age_seconds, Some(0.0));
+}
+
+#[tokio::test]
+async fn the_round_trip_a_quote_took_is_not_counted_as_the_age_of_the_quote_it_returned() {
+    // The -0.367 as seen in production: the request read the clock, the vendor took a third of a
+    // second, and the row it returned was stamped with a second read taken on the far side of
+    // that wait - then rendered against the first one. Ages are measured from the instant the
+    // request started asking, so the numbers in one payload are comparable and reproducible.
+    let (products, provider, _, clock) = setup().await;
+    provider.delay_quote_by(&clock, 4);
+    let started = clock.now_utc().naive_utc();
+
+    let quote = products
+        .price("AAPL", None, None, None, None)
+        .await
+        .unwrap();
+
+    assert_eq!(quote.age_seconds, Some(0.0));
+    // The stamp, not merely the age derived from it: a row stamped when the vendor answered is a
+    // row that outlives its TTL by the round trip, and reads negative to anyone still holding the
+    // earlier instant.
+    assert_eq!(
+        quote.fetched_at.as_deref(),
+        Some(iso_naive(started).as_str()),
+        "the row was stamped on the far side of the fetch"
+    );
+    assert_eq!(quote.as_of_age_seconds, Some(14_400.0));
 }
 
 #[tokio::test]
@@ -777,10 +887,9 @@ mod egress {
     use mmds::clock::Clock;
     use mmds::domain::intraday::Timeframe;
     use mmds::error::MarketDataError;
-    use mmds::products::{
-        BulkDateKey, IntradayRequest, ProductError, Products, ProfileBatch,
-    };
+    use mmds::products::{BulkDateKey, IntradayRequest, ProductError, Products, ProfileBatch};
     use mmds::providers::eodhd_client::EodhdClient;
+    use mmds::store::models::IntradayBarWrite;
     use serde_json::{json, Value};
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -909,20 +1018,39 @@ mod egress {
     #[tokio::test]
     async fn a_screen_is_never_answered_from_a_cache() {
         let server = MockServer::start().await;
-        mount_screen(&server, json!([["exchange", "=", "US"]]), json!({"data": []}), 200).await;
+        mount_screen(
+            &server,
+            json!([["exchange", "=", "US"]]),
+            json!({"data": []}),
+            200,
+        )
+        .await;
         let (products, _, _) = setup(&server).await;
 
         for _ in 0..2 {
-            products.screener("US", None, &[], None, 100, 0).await.unwrap();
+            products
+                .screener("US", None, &[], None, 100, 0)
+                .await
+                .unwrap();
         }
 
-        assert_eq!(requests(&server).await, 2, "a screen is a question about now");
+        assert_eq!(
+            requests(&server).await,
+            2,
+            "a screen is a question about now"
+        );
     }
 
     #[tokio::test]
     async fn an_empty_screen_is_a_200_with_no_rows() {
         let server = MockServer::start().await;
-        mount_screen(&server, json!([["exchange", "=", "AU"]]), json!({"data": []}), 200).await;
+        mount_screen(
+            &server,
+            json!([["exchange", "=", "AU"]]),
+            json!({"data": []}),
+            200,
+        )
+        .await;
         let (products, _, _) = setup(&server).await;
 
         let answer = products
@@ -936,7 +1064,13 @@ mod egress {
     #[tokio::test]
     async fn a_vendor_envelope_without_data_is_a_502_rather_than_an_empty_screen() {
         let server = MockServer::start().await;
-        mount_screen(&server, json!([["exchange", "=", "US"]]), json!({"rows": []}), 200).await;
+        mount_screen(
+            &server,
+            json!([["exchange", "=", "US"]]),
+            json!({"rows": []}),
+            200,
+        )
+        .await;
         let (products, _, _) = setup(&server).await;
 
         match products.screener("US", None, &[], None, 100, 0).await {
@@ -992,8 +1126,13 @@ mod egress {
             })),
         )
         .await;
-        mount_profile(&server, "BHP", "AU", Some(json!({"code": "BHP", "name": "BHP Group Ltd"})))
-            .await;
+        mount_profile(
+            &server,
+            "BHP",
+            "AU",
+            Some(json!({"code": "BHP", "name": "BHP Group Ltd"})),
+        )
+        .await;
         let (products, store, _) = setup(&server).await;
 
         let answer = products
@@ -1026,8 +1165,7 @@ mod egress {
         for request in &sent {
             assert_eq!(query(request, "limit"), Some("5".into()));
             assert_eq!(query(request, "sort"), None);
-            let filters: Value =
-                serde_json::from_str(&query(request, "filters").unwrap()).unwrap();
+            let filters: Value = serde_json::from_str(&query(request, "filters").unwrap()).unwrap();
             // `code` alone is not unique: the exchange filter is what pins the listing.
             assert_eq!(filters[0][0], "code");
             assert_eq!(filters[1], json!(["exchange", "=", "AU"]));
@@ -1040,7 +1178,13 @@ mod egress {
     #[tokio::test]
     async fn a_profile_memo_hit_costs_nothing_and_the_ttl_expires() {
         let server = MockServer::start().await;
-        mount_profile(&server, "WDS", "AU", Some(json!({"code": "WDS", "name": "Woodside"}))).await;
+        mount_profile(
+            &server,
+            "WDS",
+            "AU",
+            Some(json!({"code": "WDS", "name": "Woodside"})),
+        )
+        .await;
         let (products, store, clock) = setup(&server).await;
         let wanted = symbols(&["WDS"]);
 
@@ -1089,7 +1233,13 @@ mod egress {
     #[tokio::test]
     async fn a_duplicate_profile_symbol_is_asked_once() {
         let server = MockServer::start().await;
-        mount_profile(&server, "WDS", "AU", Some(json!({"code": "WDS", "name": "Woodside"}))).await;
+        mount_profile(
+            &server,
+            "WDS",
+            "AU",
+            Some(json!({"code": "WDS", "name": "Woodside"})),
+        )
+        .await;
         let (products, _, _) = setup(&server).await;
 
         products
@@ -1107,7 +1257,13 @@ mod egress {
     #[tokio::test]
     async fn one_failed_profile_call_is_that_symbol_only() {
         let server = MockServer::start().await;
-        mount_profile(&server, "WDS", "AU", Some(json!({"code": "WDS", "name": "Woodside"}))).await;
+        mount_profile(
+            &server,
+            "WDS",
+            "AU",
+            Some(json!({"code": "WDS", "name": "Woodside"})),
+        )
+        .await;
         // The vendor refuses one symbol's query; the batch must still answer the other.
         mount_screen(
             &server,
@@ -1136,18 +1292,15 @@ mod egress {
 
     // -- POST /bars/intraday -----------------------------------------------
 
-    /// `count` native 5-minute rows from 14:30 UTC on 2026-11-12 (09:30 in New York).
-    fn intraday_payload(count: usize) -> Value {
+    /// The same bars for any session date, so a test can ask the vendor for a day the chart has
+    /// scrolled back to rather than only for today.
+    fn intraday_payload_on(day: NaiveDate, count: usize) -> Value {
         let rows: Vec<Value> = (0..count)
             .map(|index| {
-                let minute = 14 * 60 + 30 + index * 5;
-                let stamp = format!(
-                    "2026-11-12 {:02}:{:02}:00",
-                    minute / 60,
-                    minute % 60
-                );
+                let stamp = day.and_hms_opt(14, 30, 0).unwrap()
+                    + chrono::Duration::minutes(index as i64 * 5);
                 json!({
-                    "date": stamp,
+                    "date": stamp.format("%Y-%m-%d %H:%M:%S").to_string(),
                     "open": 100.0 + index as f64,
                     "high": 101.0 + index as f64,
                     "low": 99.0 + index as f64,
@@ -1159,10 +1312,21 @@ mod egress {
         Value::Array(rows)
     }
 
+    /// `count` native 5-minute rows from 14:30 UTC on 2026-11-12 (09:30 in New York).
     async fn mount_intraday(server: &MockServer, symbol: &str, count: usize) {
+        mount_intraday_on(
+            server,
+            symbol,
+            NaiveDate::from_ymd_opt(2026, 11, 12).unwrap(),
+            count,
+        )
+        .await;
+    }
+
+    async fn mount_intraday_on(server: &MockServer, symbol: &str, day: NaiveDate, count: usize) {
         Mock::given(method("GET"))
             .and(path(format!("/api/intraday/{symbol}.US")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(intraday_payload(count)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(intraday_payload_on(day, count)))
             .mount(server)
             .await;
     }
@@ -1181,6 +1345,8 @@ mod egress {
                 allow_fetch: true,
                 exchange: None,
                 country_code: Some("US"),
+                from: None,
+                to: None,
             })
             .await
             .unwrap();
@@ -1220,6 +1386,8 @@ mod egress {
             allow_fetch: true,
             exchange: None,
             country_code: Some("US"),
+            from: None,
+            to: None,
         };
 
         products.intraday(request()).await.unwrap();
@@ -1251,13 +1419,309 @@ mod egress {
                 allow_fetch: false,
                 exchange: None,
                 country_code: Some("US"),
+                from: None,
+                to: None,
             })
             .await
             .unwrap();
 
         assert!(answer.bars.is_empty());
         assert_eq!(answer.short_history, vec!["TTD".to_string()]);
-        assert_eq!(requests(&server).await, 0, "cache-only never calls the vendor");
+        assert_eq!(
+            requests(&server).await,
+            0,
+            "cache-only never calls the vendor"
+        );
+    }
+
+    // -- paging a session window -------------------------------------------
+
+    /// Five-minute bars on one session date, from 14:00 UTC (09:00 in New York).
+    fn bars_on(day: NaiveDate, minutes: &[u32]) -> Vec<IntradayBarWrite> {
+        minutes
+            .iter()
+            .map(|minute| IntradayBarWrite {
+                symbol: "AAPL".to_string(),
+                exchange: Some("US".to_string()),
+                ts_utc: day.and_hms_opt(14, *minute, 0).unwrap(),
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.5,
+                volume: 1_000,
+                adjusted: false,
+            })
+            .collect()
+    }
+
+    /// A request for `AAPL`'s 5-minute tape, optionally anchored to a paging window.
+    fn page<'a>(
+        symbols: &'a [String],
+        limit: i64,
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> IntradayRequest<'a> {
+        IntradayRequest {
+            symbols,
+            timeframe: Timeframe::FiveMin,
+            limit,
+            allow_fetch: true,
+            exchange: None,
+            country_code: Some("US"),
+            from,
+            to,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dated_window_reaches_bars_the_undated_page_cannot_show() {
+        let server = MockServer::start().await;
+        let (products, store, _) = setup(&server).await;
+        let day = |day| NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        for date in 3..=12 {
+            store.seed_intraday("US", "AAPL", bars_on(day(date), &[0, 5]));
+        }
+        let wanted = symbols(&["AAPL"]);
+
+        // The page a chart loads first: the newest bars the tape holds, and nothing older.
+        let latest = products
+            .intraday(page(&wanted, 3, None, None))
+            .await
+            .unwrap();
+        assert_eq!(latest.bars["AAPL"].rows.len(), 3);
+        assert_eq!(
+            latest.bars["AAPL"].rows.last().unwrap().d,
+            "2026-11-12T09:05:00"
+        );
+
+        // Scrolled back to 3 Nov: same symbol, same limit, bars the page above will never
+        // return. Before the window existed this request answered with today and said nothing.
+        let scrolled = products
+            .intraday(page(&wanted, 2, Some(day(3)), Some(day(3))))
+            .await
+            .unwrap();
+        let rows = &scrolled.bars["AAPL"].rows;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].d, "2026-11-03T09:00:00");
+        assert_eq!(rows[1].d, "2026-11-03T09:05:00");
+        assert_eq!(requests(&server).await, 0, "both pages were already held");
+    }
+
+    #[tokio::test]
+    async fn a_settled_window_is_still_free_long_after_the_ttl() {
+        let server = MockServer::start().await;
+        let day = |day| NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        mount_intraday_on(&server, "AAPL", day(3), 3).await;
+        let (products, store, clock) = setup(&server).await;
+        // A tape that also holds today, so the assertions below prove the answer came from the
+        // window rather than from whatever the newest rows happen to be.
+        store.seed_intraday("US", "AAPL", bars_on(day(12), &[0, 5]));
+        let wanted = symbols(&["AAPL"]);
+        let scrolled_back = || page(&wanted, 3, Some(day(3)), Some(day(3)));
+
+        let first = products.intraday(scrolled_back()).await.unwrap();
+        assert_eq!(first.fetched, vec!["AAPL".to_string()]);
+        assert_eq!(requests(&server).await, 1);
+
+        // The same closed session, asked for a day later. Its bars cannot change, so applying
+        // the live TTL here would bill for history already held - and a chart paging back
+        // through a month would pay for that month over and over.
+        clock.advance_seconds(86_400);
+        let again = products.intraday(scrolled_back()).await.unwrap();
+        assert_eq!(
+            requests(&server).await,
+            1,
+            "settled history is never re-billed"
+        );
+        assert!(again.fetched.is_empty());
+        assert_eq!(again.provider, "cache");
+        assert_eq!(again.bars["AAPL"].rows.len(), 3);
+        assert_eq!(again.bars["AAPL"].rows[0].d, "2026-11-03T09:30:00");
+    }
+
+    #[tokio::test]
+    async fn a_complete_window_narrower_than_limit_is_not_re_billed() {
+        let server = MockServer::start().await;
+        let day = |day| NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        mount_intraday_on(&server, "AAPL", day(3), 78).await;
+        let (products, store, clock) = setup(&server).await;
+        let wanted = symbols(&["AAPL"]);
+        let scrolled_back = || page(&wanted, 500, Some(day(3)), Some(day(3)));
+
+        // 500 is the chart's page size; one session cannot fill it. Before the marker, this
+        // request saw 78 < 500 and fetched on every scroll of a page it already held.
+        let first = products.intraday(scrolled_back()).await.unwrap();
+        assert_eq!(first.fetched, vec!["AAPL".to_string()]);
+        assert_eq!(first.bars["AAPL"].rows.len(), 78);
+        assert_eq!(requests(&server).await, 1);
+        let marker = store
+            .intraday_pull("US", "AAPL", day(3), day(3))
+            .expect("the completed pull is recorded");
+        assert_eq!(marker.rows, 78);
+
+        clock.advance_seconds(86_400);
+        let again = products.intraday(scrolled_back()).await.unwrap();
+
+        assert_eq!(
+            requests(&server).await,
+            1,
+            "a complete window narrower than limit is history, not a cache miss"
+        );
+        assert!(again.fetched.is_empty());
+        assert_eq!(again.provider, "cache");
+        assert_eq!(again.bars["AAPL"].rows.len(), 78);
+    }
+
+    #[tokio::test]
+    async fn an_empty_settled_window_is_remembered_too() {
+        let server = MockServer::start().await;
+        let day = |day| NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        mount_intraday_on(&server, "AAPL", day(7), 0).await;
+        let (products, store, clock) = setup(&server).await;
+        let wanted = symbols(&["AAPL"]);
+        let holiday = || page(&wanted, 500, Some(day(7)), Some(day(7)));
+
+        // A closed session with no bars is a fact about the window. Answering it once and
+        // recording zero is what stops a chart scrolling past a holiday from re-billing it.
+        let first = products.intraday(holiday()).await.unwrap();
+        assert_eq!(first.fetched, vec!["AAPL".to_string()]);
+        assert_eq!(first.short_history, vec!["AAPL".to_string()]);
+        assert!(first.bars.is_empty());
+        assert_eq!(
+            store
+                .intraday_pull("US", "AAPL", day(7), day(7))
+                .expect("the empty pull is recorded")
+                .rows,
+            0
+        );
+        assert_eq!(requests(&server).await, 1);
+
+        clock.advance_seconds(86_400);
+        let again = products.intraday(holiday()).await.unwrap();
+
+        assert_eq!(
+            requests(&server).await,
+            1,
+            "an empty settled window is not re-billed"
+        );
+        assert!(again.fetched.is_empty());
+        assert_eq!(again.provider, "cache");
+        assert_eq!(again.short_history, vec!["AAPL".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_window_older_than_the_tape_gets_no_marker() {
+        let server = MockServer::start().await;
+        let old = date(2026, 9, 1);
+        mount_intraday_on(&server, "AAPL", old, 1).await;
+        let (products, store, _) = setup(&server).await;
+        let wanted = symbols(&["AAPL"]);
+        let beyond = || page(&wanted, 500, Some(old), Some(old));
+
+        products.intraday(beyond()).await.unwrap();
+        assert_eq!(requests(&server).await, 1);
+        // The tape's retention starts 30 days back (13 Oct, from a 12 Nov clock). A marker for
+        // a window before that edge would vouch for rows the next prune may delete, so none is
+        // written -- and the next scroll pays again, exactly as INTERFACE.md says it will.
+        assert!(store.intraday_pull("US", "AAPL", old, old).is_none());
+
+        products.intraday(beyond()).await.unwrap();
+        assert_eq!(requests(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn the_live_edge_is_billed_again_once_the_ttl_expires() {
+        let server = MockServer::start().await;
+        mount_intraday(&server, "AAPL", 3).await;
+        let (products, _store, clock) = setup(&server).await;
+        let wanted = symbols(&["AAPL"]);
+
+        // The same request naming no bounds means today, so it keeps refreshing: the settled
+        // exemption above must not freeze the live chart along with the archive.
+        products
+            .intraday(page(&wanted, 3, None, None))
+            .await
+            .unwrap();
+        assert_eq!(requests(&server).await, 1);
+        clock.advance_seconds(301);
+        products
+            .intraday(page(&wanted, 3, None, None))
+            .await
+            .unwrap();
+        assert_eq!(requests(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_window_reaching_today_is_billed_again_once_the_ttl_expires() {
+        let server = MockServer::start().await;
+        let day = |day| NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        mount_intraday_on(&server, "AAPL", day(10), 3).await;
+        let (products, store, clock) = setup(&server).await;
+        let wanted = symbols(&["AAPL"]);
+        let live = || page(&wanted, 500, Some(day(10)), Some(day(12)));
+
+        products.intraday(live()).await.unwrap();
+        assert_eq!(requests(&server).await, 1);
+        assert!(
+            store
+                .intraday_pull("US", "AAPL", day(10), day(12))
+                .is_some(),
+            "the pull is recorded even though the window reaches today"
+        );
+
+        // The marker is fresh, so a second scroll inside the TTL is free.
+        clock.advance_seconds(60);
+        let cached = products.intraday(live()).await.unwrap();
+        assert_eq!(requests(&server).await, 1);
+        assert!(cached.fetched.is_empty());
+
+        // Today is still being written, so past the TTL the marker cannot stand in for a pull.
+        clock.advance_seconds(301);
+        let refreshed = products.intraday(live()).await.unwrap();
+        assert_eq!(requests(&server).await, 2);
+        assert_eq!(refreshed.fetched, vec!["AAPL".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_from_after_the_implied_today_is_refused() {
+        let server = MockServer::start().await;
+        let (products, _store, _clock) = setup(&server).await;
+        let wanted = symbols(&["AAPL"]);
+
+        // With `to` omitted, "today at the exchange" is the implied upper bound. A `from` past it
+        // is an inverted range, and the API's own check cannot see it because it never received a
+        // `to`. The products layer has to refuse rather than fetch a backwards window.
+        let error = products
+            .intraday(page(&wanted, 5, Some(date(2026, 11, 13)), None))
+            .await
+            .expect_err("a future `from` is not a window");
+
+        let refusal = refusal(error);
+        assert_eq!(refusal.status, 400);
+        assert_eq!(refusal.reason, "bad-window");
+        assert_eq!(requests(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn the_vendor_is_asked_for_the_window_and_not_for_the_latest_page() {
+        let server = MockServer::start().await;
+        let day = |day| NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        mount_intraday_on(&server, "AAPL", day(3), 1).await;
+        let (products, _store, _) = setup(&server).await;
+        let wanted = symbols(&["AAPL"]);
+
+        products
+            .intraday(page(&wanted, 5, Some(day(3)), Some(day(4))))
+            .await
+            .unwrap();
+
+        // The window's own span in the vendor's units, rather than the trailing days an
+        // unbounded request asks for: 3 Nov 00:00 in New York is 05:00 UTC, and the window
+        // closes at 5 Nov 00:00 local, which is 05:00 UTC too now daylight saving has ended.
+        let sent = server.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(query(&sent[0], "from").as_deref(), Some("1793682000"));
+        assert_eq!(query(&sent[0], "to").as_deref(), Some("1793854800"));
     }
 
     // -- POST /bars/bulk ---------------------------------------------------

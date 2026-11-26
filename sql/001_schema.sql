@@ -9,7 +9,8 @@
  * migration. See README §"The Back_Test -> Market_Data rename".
  *
  * Three tables, as specified: SymbolPriceCache, DailySnapshot, IndicatorCache. Two more arrived
- * with the EODHD egress routes (2026-11-12): IntradayBar5Min and BulkSnapshotPull.
+ * with the EODHD egress routes (2026-11-12): IntradayBar5Min and BulkSnapshotPull. A sixth,
+ * IntradayWindowPull (2026-11-27), records which intraday paging windows a vendor pull covered.
  *
  * Idempotent: safe to re-run. Everything uses CREATE ... IF NOT EXISTS style
  * guards because the daily job calls ensure_schema() on every start.
@@ -608,6 +609,73 @@ IF NOT EXISTS (SELECT 1 FROM dbo.ColumnDoc WHERE TableName = 'BulkSnapshotPull' 
     VALUES ('BulkSnapshotPull', 'Market', 'varchar(8)', 'market code',
             'The vendor market parameter that was pulled: US or AU.',
             'Called Market rather than Exchange because that is the parameter /eod-bulk-last-day takes and the word POST /bars/bulk answers with. Part of the clustered key: one completeness fact per market per session.');
+GO
+
+/* ------------------------------------------------------------------ */
+/* 9. IntradayWindowPull — the intraday paging marker (2026-11-27)     */
+/* ------------------------------------------------------------------ */
+/* A window narrower than `limit` cannot be proved complete by its bar count: the tape holding
+   fewer buckets than were asked for is equally consistent with "this window holds that many"
+   and "this window was never fetched". That ambiguity made the settled-window exemption serve an
+   empty answer for a window nobody had pulled. This table is the missing fact: the vendor was
+   asked for exactly [FromDate, ToDate] for this series and answered BarCount native 5m rows.
+
+   Zero is recorded on purpose. A closed holiday window that answered with no bars is a fact
+   about the window; without the row, every scroll past it would re-ask the vendor and re-bill
+   for the same emptiness.
+
+   Exact match, not containment: a pull is evidence for the window it was asked for. A wider pull
+   is not evidence for a narrower one, because the vendor may have had no rows for the narrower
+   window at the time it answered.
+
+   FromDate is the pruning key. The tape is pruned at MDS_INTRADAY_RETENTION_DAYS, and a marker
+   whose window begins at or before that edge can no longer be trusted -- the rows it attests may
+   already be gone. Deleting it forces a refetch, which is the safe direction. */
+
+IF OBJECT_ID('dbo.IntradayWindowPull', 'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.IntradayWindowPull (
+        Exchange   varchar(8)  NOT NULL,
+        SymbolCode varchar(24) NOT NULL,
+        FromDate   date        NOT NULL,
+        ToDate     date        NOT NULL,
+        BarCount   int         NOT NULL,
+        Provider   varchar(16) NOT NULL,
+        PulledUtc  datetime2   NOT NULL CONSTRAINT DF_IntradayWindowPull_PulledUtc DEFAULT (SYSUTCDATETIME()),
+        CONSTRAINT PK_IntradayWindowPull PRIMARY KEY CLUSTERED
+            (Exchange, SymbolCode, FromDate, ToDate)
+    );
+END
+GO
+
+IF NOT EXISTS (SELECT 1 FROM dbo.TableDoc WHERE TableName = 'IntradayWindowPull')
+    INSERT INTO dbo.TableDoc (TableName, Grain, Purpose, RowCountNote, DataSource)
+    VALUES ('IntradayWindowPull',
+            'one row per symbol per exchange per completed intraday window pull',
+            'THE COMPLETENESS MARKER for one intraday paging window, written by D:\McTrader_Market_Data_Service POST /bars/intraday after a vendor pull. A row says the vendor was asked for exactly [FromDate, ToDate] and answered BarCount native 5-minute rows. The endpoint serves a settled window from the tape only when this row exists: a window narrower than `limit` holds fewer buckets than were asked for even after a complete pull, so bar count alone cannot distinguish it from a window never fetched. Zero is recorded for a closed window that answered with no bars. Exact match, never containment. Pruned with the tape at MDS_INTRADAY_RETENTION_DAYS.',
+            'one row per (symbol, exchange, window) pulled; bounded by distinct scroll windows, not by bars',
+            'measured');
+GO
+
+IF NOT EXISTS (SELECT 1 FROM dbo.ColumnDoc WHERE TableName = 'IntradayWindowPull' AND ColumnName = 'BarCount')
+    INSERT INTO dbo.ColumnDoc (TableName, ColumnName, DataType, Unit, Meaning, Notes)
+    VALUES ('IntradayWindowPull', 'BarCount', 'int', 'native 5m rows',
+            'How many native 5-minute rows the vendor returned for this exact window.',
+            'Zero is a fact, not a miss: a holiday or a non-trading symbol is remembered so the window is not re-billed on every scroll. The count is not compared with `limit` -- a one-session window can hold fewer buckets than the caller asked for and still be complete.');
+GO
+
+IF NOT EXISTS (SELECT 1 FROM dbo.ColumnDoc WHERE TableName = 'IntradayWindowPull' AND ColumnName = 'FromDate')
+    INSERT INTO dbo.ColumnDoc (TableName, ColumnName, DataType, Unit, Meaning, Notes)
+    VALUES ('IntradayWindowPull', 'FromDate', 'date', 'exchange-local session date',
+            'The oldest session date of the window the pull was asked for, inclusive.',
+            'Part of the clustered key and the pruning key. Markers whose FromDate is at or before the tape''s retention edge are deleted with the tape: the rows the pull wrote may already have been pruned, so the marker would vouch for history the service no longer owns.');
+GO
+
+IF NOT EXISTS (SELECT 1 FROM dbo.ColumnDoc WHERE TableName = 'IntradayWindowPull' AND ColumnName = 'PulledUtc')
+    INSERT INTO dbo.ColumnDoc (TableName, ColumnName, DataType, Unit, Meaning, Notes)
+    VALUES ('IntradayWindowPull', 'PulledUtc', 'datetime2', 'UTC instant',
+            'When the pull completed, from the database''s clock.',
+            'A re-pull of the same window updates the count and this instant in place. The settled-window exemption ignores it; a live window uses it only as the same TTL the tape uses.');
 GO
 
 /* The screener's tariff row.

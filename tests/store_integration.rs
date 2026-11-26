@@ -310,14 +310,20 @@ async fn the_spend_ledger_counts_one_call_once_after_the_schema_ran() {
             .expect("the ledger writes");
     }
 
-    let summary = store.usage_summary(Some(day)).await.expect("the summary reads");
+    let summary = store
+        .usage_summary(Some(day))
+        .await
+        .expect("the summary reads");
     let row = summary
         .by_caller
         .iter()
         .find(|row| row.caller == caller)
         .expect("the test caller has a ledger row");
     assert_eq!(row.calls, 3, "three recorded calls must be three calls");
-    assert_eq!(row.cost, 15, "three five-unit calls must cost fifteen units");
+    assert_eq!(
+        row.cost, 15,
+        "three five-unit calls must cost fifteen units"
+    );
 
     // Leave a shared test database as it was found.
     let mut client = raw_client(&database).await;

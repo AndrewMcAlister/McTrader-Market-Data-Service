@@ -209,7 +209,10 @@ mod tests {
 
     #[test]
     fn the_session_zone_is_the_one_the_completion_rule_reads() {
-        assert_eq!(exchange_timezone("us").unwrap(), "America/New_York".parse::<Tz>().unwrap());
+        assert_eq!(
+            exchange_timezone("us").unwrap(),
+            "America/New_York".parse::<Tz>().unwrap()
+        );
         assert_eq!(
             exchange_timezone(" AU ").unwrap(),
             "Australia/Sydney".parse::<Tz>().unwrap()

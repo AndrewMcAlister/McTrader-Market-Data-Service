@@ -333,3 +333,36 @@ return that reads it, and nothing later can tell the difference. So the complete
 recorded only when a pull is whole; an unmarked session is returned once, on the response of the
 pull that produced it, and never served as complete afterwards.
 
+## G-22 · Settled intraday windows
+
+- **Location:** `src/products.rs` · `fn intraday(`
+- **Location:** `src/domain/intraday.rs` · `fn is_settled(`
+- **Gates:** Whether `POST /bars/intraday` may serve its own 5-minute tape instead of fetching.
+- **Trigger:** The request names a `from`/`to` window whose newest date is before today at the
+  exchange, the window begins after the tape's retention edge, and `IntradayWindowPull` records a
+  **completed pull of that exact window** for the symbol. `limit` bar count alone is not the gate.
+- **Clear:** Nothing to clear — a settled window is served however old its `PulledUtc` is. Naming
+  no window, or one that reaches today, falls back to the TTL. A marker at or before the retention
+  edge is deleted with the tape, because the rows it attests may already be pruned.
+- **Config:** `MDS_INTRADAY_TTL_SECONDS` (300), which this exempts settled windows from entirely,
+  and `MDS_INTRADAY_RETENTION_DAYS` (30), which bounds the markers.
+- **Tests:** `tests/products.rs` · `a_settled_window_is_still_free_long_after_the_ttl`,
+  `a_complete_window_narrower_than_limit_is_not_re_billed`,
+  `an_empty_settled_window_is_remembered_too`, `a_window_older_than_the_tape_gets_no_marker`,
+  `a_window_reaching_today_is_billed_again_once_the_ttl_expires`, and
+  `the_live_edge_is_billed_again_once_the_ttl_expires` for the exemption not leaking into today
+
+A bar from a session that closed last week will not be revised, so the TTL that keeps the session
+in progress honest must not make the tape refetch history. Without the exemption, every scroll of a
+chart paging back through a month bills 5 units per symbol for bars that cannot have changed. The
+exemption is reached only by a request that names its own window — an unbounded request means
+today, and today is still in progress, so it keeps refreshing.
+
+The marker is what makes the exemption sound. The old test asked the tape for `limit` buckets; a
+one-session 5-minute page holds 78 against a chart's 500, so a complete pull never looked complete
+and every scroll re-billed it. A bar count also cannot tell a window that was pulled and is empty
+(a holiday) from one that was never pulled, which is how a scroll-back could be answered with
+nothing. `IntradayWindowPull` records the exact window after every pull, zero bars included: a row
+is evidence, an absent row is not. Markers for windows reaching today are written too, but there
+the TTL still applies.
+

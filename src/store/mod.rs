@@ -1,8 +1,9 @@
 //! The store: the owned tables, plus the estate tables the service reads.
 //!
 //! The owned tables are `SymbolPriceCache`, `DailySnapshot`, `IndicatorCache` (the three the
-//! service was built on) and the two the EODHD egress routes added: `IntradayBar5Min` and
-//! `BulkSnapshotPull`.
+//! service was built on), the two the EODHD egress routes added: `IntradayBar5Min` and
+//! `BulkSnapshotPull`, and `IntradayWindowPull`, the marker that says which paging windows a
+//! vendor pull covered.
 //!
 //! Nothing here names a caller, an HTTP route, or a provider. A repository answers a question
 //! about persisted rows and nothing else; the products layer decides when to ask, and the API

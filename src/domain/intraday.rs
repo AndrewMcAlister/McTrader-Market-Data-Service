@@ -102,12 +102,46 @@ impl Timeframe {
     /// buckets are discarded when the answer is trimmed to `limit`.
     pub fn native_rows_needed(self, limit: i64) -> i64 {
         let per_bucket = i64::try_from(self.bars_per_bucket()).unwrap_or(i64::MAX);
-        limit.max(1).saturating_mul(per_bucket).saturating_add(per_bucket.saturating_mul(2))
+        limit
+            .max(1)
+            .saturating_mul(per_bucket)
+            .saturating_add(per_bucket.saturating_mul(2))
     }
 }
 
 /// The vendor's 5m ceiling, in days, for one intraday request.
 pub const VENDOR_MAX_WINDOW_DAYS: i64 = 600;
+
+/// A closed range of exchange-local session dates — the axis a chart pages along.
+///
+/// A chart scrolling backwards holds a *date*, not an instant: it asks for the week before the
+/// week it already has. The store keys rows on a UTC instant and a US session spans two UTC
+/// dates, so the range is stated in the exchange's own zone and converted once, by the caller
+/// that knows which zone that is.
+///
+/// Both ends are inclusive, and both are always known: an open end would mean "whatever the tape
+/// happens to hold", which is not a position a caller can page by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionWindow {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+}
+
+impl SessionWindow {
+    /// Whole calendar days in the range, both ends counted.
+    pub fn days(self) -> i64 {
+        (self.to - self.from).num_days() + 1
+    }
+
+    /// True when every session in the range has finished, given today at the exchange.
+    ///
+    /// This is what makes a paged window cacheable forever: a bar from a session that closed
+    /// last week will not be revised, so the TTL that keeps the session *in progress* honest
+    /// must not make the tape refetch it on every scroll.
+    pub fn is_settled(self, today: NaiveDate) -> bool {
+        self.to < today
+    }
+}
 
 impl std::fmt::Display for Timeframe {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -135,7 +169,11 @@ pub struct IntradayRow {
 /// the exchange's zone), then each session's rows are chunked consecutively in timestamp order.
 /// A short final bucket is kept, not dropped. `d` — the returned row's timestamp — is the first
 /// bar's.
-pub fn aggregate<F>(rows: &[IntradayRow], timeframe: Timeframe, session_date_of: F) -> Vec<IntradayRow>
+pub fn aggregate<F>(
+    rows: &[IntradayRow],
+    timeframe: Timeframe,
+    session_date_of: F,
+) -> Vec<IntradayRow>
 where
     F: Fn(NaiveDateTime) -> NaiveDate,
 {
@@ -263,7 +301,10 @@ mod tests {
         assert_eq!(Timeframe::OneHour.window_days(3), 14);
         assert_eq!(Timeframe::FourHour.window_days(48), 72);
         assert_eq!(Timeframe::FourHour.window_days(3), 30);
-        assert_eq!(Timeframe::FourHour.window_days(10_000), VENDOR_MAX_WINDOW_DAYS);
+        assert_eq!(
+            Timeframe::FourHour.window_days(10_000),
+            VENDOR_MAX_WINDOW_DAYS
+        );
         assert_eq!(Timeframe::FiveMin.window_days(0), 7);
     }
 
@@ -295,8 +336,14 @@ mod tests {
         assert_eq!(bars[1].ts_utc, rows[3].ts_utc);
         assert_eq!(bars[0].open, rows[0].open);
         assert_eq!(bars[0].close, rows[2].close);
-        assert_eq!(bars[0].high, rows.iter().take(3).map(|r| r.high).fold(f64::MIN, f64::max));
-        assert_eq!(bars[0].low, rows.iter().take(3).map(|r| r.low).fold(f64::MAX, f64::min));
+        assert_eq!(
+            bars[0].high,
+            rows.iter().take(3).map(|r| r.high).fold(f64::MIN, f64::max)
+        );
+        assert_eq!(
+            bars[0].low,
+            rows.iter().take(3).map(|r| r.low).fold(f64::MAX, f64::min)
+        );
         assert_eq!(bars[0].volume, 300);
     }
 
@@ -321,16 +368,27 @@ mod tests {
         let bars = aggregate(&rows, Timeframe::FourHour, utc_day);
 
         assert_eq!(bars.len(), 4);
-        assert_eq!(bars[0].ts_utc.date(), NaiveDate::from_ymd_opt(2026, 11, 10).unwrap());
-        assert_eq!(bars[1].ts_utc.date(), NaiveDate::from_ymd_opt(2026, 11, 10).unwrap());
-        assert_eq!(bars[2].ts_utc.date(), NaiveDate::from_ymd_opt(2026, 11, 11).unwrap());
+        assert_eq!(
+            bars[0].ts_utc.date(),
+            NaiveDate::from_ymd_opt(2026, 11, 10).unwrap()
+        );
+        assert_eq!(
+            bars[1].ts_utc.date(),
+            NaiveDate::from_ymd_opt(2026, 11, 10).unwrap()
+        );
+        assert_eq!(
+            bars[2].ts_utc.date(),
+            NaiveDate::from_ymd_opt(2026, 11, 11).unwrap()
+        );
         // The first bucket of the second session starts at that session's first bar.
         assert_eq!(bars[2].ts_utc, rows[60].ts_utc);
         // The last bucket holds the 12 bars left over from the second session, alone.
         assert_eq!(bars[3].volume, 12 * 100);
         for bar in &bars {
-            assert!(bar.ts_utc.date() == NaiveDate::from_ymd_opt(2026, 11, 10).unwrap()
-                || bar.ts_utc.date() == NaiveDate::from_ymd_opt(2026, 11, 11).unwrap());
+            assert!(
+                bar.ts_utc.date() == NaiveDate::from_ymd_opt(2026, 11, 10).unwrap()
+                    || bar.ts_utc.date() == NaiveDate::from_ymd_opt(2026, 11, 11).unwrap()
+            );
         }
     }
 

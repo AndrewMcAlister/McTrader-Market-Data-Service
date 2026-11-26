@@ -28,18 +28,20 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chrono::{Duration, NaiveDate, NaiveDateTime};
+use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use chrono_tz::Tz;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::clock::{iso_naive, now_naive, seconds_between, Clock};
+use crate::clock::{iso_naive, local_at, now_naive, seconds_between, Clock};
 use crate::config::Settings;
 use crate::domain::asset_class::AssetClass;
 use crate::domain::atr;
 use crate::domain::availability::COUNTRIES;
 use crate::domain::exchanges::{exchange_for, resolve_exchange};
-use crate::domain::intraday::{aggregate, IntradayRow, Timeframe};
+use crate::domain::intraday::{
+    aggregate, IntradayRow, SessionWindow, Timeframe, VENDOR_MAX_WINDOW_DAYS,
+};
 use crate::domain::screener::{
     parse_sort, profile_filters, screener_wire_filters, PROFILE_QUERY_LIMIT,
 };
@@ -54,7 +56,7 @@ use crate::providers::router::{ProviderRouter, RouterStats};
 use crate::refresh::RefreshStore;
 use crate::store::models::{
     CachedPrice, DailyBarWrite, IndicatorWrite, IntradayBarWrite, PriceRow, StoredBar,
-    StoredIndicator, StoredIntradayBar,
+    StoredIndicator, StoredIntradayBar, UtcSpan,
 };
 use crate::store::{
     BulkPullRepository, DailyBarRepository, IndicatorRepository, IntradayRepository,
@@ -518,6 +520,11 @@ pub struct IntradayRequest<'a> {
     pub allow_fetch: bool,
     pub exchange: Option<&'a str>,
     pub country_code: Option<&'a str>,
+    /// Inclusive exchange-local session dates to bound the answer, for paging back through
+    /// history. Naming either one anchors the request to a window; naming neither asks for the
+    /// newest bars the tape holds, which is what it always meant.
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
 }
 
 /// One requested bulk date.
@@ -565,7 +572,6 @@ pub struct BulkResponse {
     pub partial: Vec<String>,
     pub dates: BTreeMap<String, BulkSession>,
 }
-
 
 /// The caller-supplied half of an ATR request.
 #[derive(Debug, Clone)]
@@ -927,8 +933,11 @@ impl Products {
             );
         }
 
-        let cached = self.store.get_prices(&wanted, &market).await?;
+        // One clock read for the whole request. Every age below — and the `fetched_at` stamped
+        // on a row the vendor just supplied — is measured against this same instant, so an age
+        // cannot come out negative because the vendor took a third of a second to answer.
         let now = now_naive(self.clock.as_ref());
+        let cached = self.store.get_prices(&wanted, &market).await?;
         let mut quotes: BTreeMap<String, QuotePayload> = BTreeMap::new();
         let mut stale: Vec<String> = Vec::new();
         for symbol in &wanted {
@@ -948,7 +957,7 @@ impl Products {
         if !stale.is_empty() {
             let use_bulk = self.use_bulk(stale.len(), &market);
             if use_bulk {
-                let banked = self.bulk_quotes(&stale, &market).await?;
+                let banked = self.bulk_quotes(&stale, &market, now).await?;
                 for symbol in &stale {
                     if let Some(row) = banked.get(symbol) {
                         quotes.insert(symbol.clone(), quote_payload(row, now));
@@ -969,7 +978,7 @@ impl Products {
                         missing.push(symbol.clone());
                         continue;
                     };
-                    let row = row_from_quote(&quote, &market, now_naive(self.clock.as_ref()));
+                    let row = row_from_quote(&quote, &market, now);
                     let cached_row = cached_from_row(&row);
                     quotes.insert(symbol.clone(), quote_payload(&cached_row, now));
                     written.insert(symbol.clone(), cached_row);
@@ -1051,13 +1060,17 @@ impl Products {
     /// Every row the response can price is written to `SymbolPriceCache`, not just the
     /// requested ones: one bulk call then warms the cache for the scanners *and* for everyone
     /// asking about a single symbol afterwards.
+    ///
+    /// `now` is the caller's request instant, not a fresh clock read: the rows stamped here are
+    /// rendered with the caller's `now`, and two reads would make every age negative by the
+    /// time spent waiting on the vendor and on [`Self::bulk`].
     async fn bulk_quotes(
         &self,
         symbols: &[String],
         exchange: &str,
+        now: NaiveDateTime,
     ) -> Result<HashMap<String, CachedPrice>, ProductError> {
         let mut state = self.bulk.lock().await;
-        let now = now_naive(self.clock.as_ref());
         let fresh = state
             .fetched_at
             .is_some_and(|at| seconds_between(now, at) < BULK_SNAPSHOT_TTL_SECONDS);
@@ -1136,7 +1149,8 @@ impl Products {
             let mut state = self.bulk.lock().await;
             state.fetched_at = None;
         }
-        self.bulk_quotes(&[], exchange).await?;
+        self.bulk_quotes(&[], exchange, now_naive(self.clock.as_ref()))
+            .await?;
         let state = self.bulk.lock().await;
         Ok(state.snapshot.len())
     }
@@ -1706,14 +1720,14 @@ impl Products {
     /// omit a code and there would be no way to tell "no row" from "not covered".
     ///
     /// A single symbol's failure is that symbol's `error`, never the batch's.
-    pub async fn profiles(&self, request: ProfileBatch<'_>) -> Result<ProfilesResponse, ProductError> {
+    pub async fn profiles(
+        &self,
+        request: ProfileBatch<'_>,
+    ) -> Result<ProfilesResponse, ProductError> {
         let raw: Vec<&str> = request.symbols.iter().map(String::as_str).collect();
         let market = resolve_exchange(request.exchange, request.country_code, &raw, None)?;
         require_supported_market(&market)?;
-        let client = self
-            .client
-            .clone()
-            .ok_or(ProductError::Unavailable)?;
+        let client = self.client.clone().ok_or(ProductError::Unavailable)?;
 
         let mut roots: Vec<String> = Vec::with_capacity(request.symbols.len());
         let mut missing: Vec<String> = Vec::new();
@@ -1742,7 +1756,9 @@ impl Products {
                 match memo.get(&(root.clone(), market.clone())) {
                     Some(hit) if seconds_between(now, hit.stored_at) <= PROFILE_TTL_SECONDS => {
                         profiles.insert(root.clone(), hit.entry.clone());
-                        self.counters.profile_memo_hits.fetch_add(1, Ordering::Relaxed);
+                        self.counters
+                            .profile_memo_hits
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                     _ => pending.push(root.clone()),
                 }
@@ -1751,10 +1767,8 @@ impl Products {
 
         let fetched = self.fetch_profiles(&client, &pending, &market).await;
         for entry in &fetched {
-            if !entry.found {
-                if !missing.contains(&entry.symbol) {
-                    missing.push(entry.symbol.clone());
-                }
+            if !entry.found && !missing.contains(&entry.symbol) {
+                missing.push(entry.symbol.clone());
             }
             profiles.insert(entry.symbol.clone(), entry.clone());
         }
@@ -1778,7 +1792,11 @@ impl Products {
 
         Ok(ProfilesResponse {
             provider: "eodhd".to_string(),
-            country_code: request.country_code.unwrap_or_default().trim().to_uppercase(),
+            country_code: request
+                .country_code
+                .unwrap_or_default()
+                .trim()
+                .to_uppercase(),
             exchange: market,
             requested: request.symbols.len(),
             complete: ordered_missing.is_empty()
@@ -1897,11 +1915,9 @@ impl Products {
             );
         }
         if request.limit < 1 {
-            return Err(MarketDataError::bad_request(
-                "bad-limit",
-                "limit must be at least 1",
-            )
-            .into());
+            return Err(
+                MarketDataError::bad_request("bad-limit", "limit must be at least 1").into(),
+            );
         }
 
         let limit = request.limit;
@@ -1909,11 +1925,32 @@ impl Products {
         let zone = exchange_timezone(&market).unwrap_or(Tz::UTC);
         let needed = timeframe.native_rows_needed(limit);
         let now = now_naive(self.clock.as_ref());
+        let today = now.and_utc().with_timezone(&zone).date_naive();
+
+        // A paging window, if the caller named one. Both ends become concrete, because an open
+        // end would mean "whatever the tape happens to hold" — not a position a caller can page
+        // by, and one that would answer the same request differently an hour later.
+        let window = normalise_window(request.from, request.to, timeframe, limit, today)?;
+        // The window as the tape sees it. Bounding the *read* is what makes scroll-back work at
+        // all: unbounded, the store hands back the newest rows, which are never the ones asked
+        // for, and the caller dead-ends on window after window of bars it already has.
+        let span = window.map(|window| utc_span(window, zone));
+        // A window whose sessions have all closed cannot change, so once a *complete pull* of it
+        // is recorded the tape is the answer however long ago it was fetched. The TTL exists to
+        // keep the session in progress honest; applying it to settled history would re-bill the
+        // vendor on every scroll of the wheel.
+        let settled = window.is_some_and(|window| window.is_settled(today));
+        // Markers age out with the tape. A window that begins at or before this date may already
+        // have had its oldest rows pruned, so a marker for it is not evidence of a complete
+        // answer — requiring `from >` the edge is the conservative side of that boundary.
+        let retention_start = today - Duration::days(self.settings.intraday_retention_days.max(1));
+        // The same window in the vendor's units, settled once for the whole batch.
+        let range = vendor_range(span, timeframe, limit, now);
 
         let mut bars: BTreeMap<String, BarsEntry> = BTreeMap::new();
         let mut fetched: Vec<String> = Vec::new();
         let mut short: Vec<String> = Vec::new();
-        let mut prunable = false;
+        let mut pulled = false;
         let take = usize::try_from(limit).unwrap_or(usize::MAX);
         let zone_of = |at: NaiveDateTime| at.and_utc().with_timezone(&zone).date_naive();
 
@@ -1921,10 +1958,36 @@ impl Products {
             // The stored tape is aggregated before the fetch decision, because whether it can
             // answer is a question about buckets, not rows: a session's last bucket is short,
             // so a row count alone would refetch a tape that already holds the answer.
-            let stored = self.store.get_intraday_bars(&market, symbol, needed).await?;
+            let stored = self
+                .store
+                .get_intraday_bars(&market, symbol, needed, span)
+                .await?;
             let stored_bars = aggregate(&rows_from_stored(&stored), timeframe, zone_of);
-            let cached = stored_bars.len() >= take
-                && tape_is_fresh(&stored, now, self.settings.intraday_ttl_seconds);
+            // The old completeness test: enough buckets to answer, on a tape that may be served.
+            // A window narrower than `limit` can never satisfy it, even after a full pull.
+            let enough = stored_bars.len() >= take
+                && (settled || tape_is_fresh(&stored, now, self.settings.intraday_ttl_seconds));
+            // ...so a narrow window asks the marker whether this exact pull happened. Only when
+            // the tape cannot answer: a marker reads one indexed row and is not worth a round
+            // trip on the common path.
+            let window_pull = if enough {
+                None
+            } else {
+                match window {
+                    Some(window) if window.from > retention_start => {
+                        self.store
+                            .intraday_window_pull(&market, symbol, window.from, window.to)
+                            .await?
+                    }
+                    _ => None,
+                }
+            };
+            // A marker proves the window is complete; the TTL still applies to a window that
+            // reaches today, because that session is still being written.
+            let covered = window_pull.as_ref().is_some_and(|pull| {
+                settled || seconds_between(now, pull.pulled_at) < self.settings.intraday_ttl_seconds
+            });
+            let cached = enough || covered;
 
             let derived = if cached || !request.allow_fetch {
                 if !stored_bars.is_empty() {
@@ -1936,12 +1999,39 @@ impl Products {
             } else {
                 let client = self.client.as_ref().ok_or(ProductError::Unavailable)?;
                 let native = self
-                    .fetch_intraday(client, symbol, &market, timeframe, limit)
+                    .fetch_intraday(client, symbol, &market, timeframe, range)
                     .await?;
                 if !native.is_empty() {
                     self.write_intraday(symbol, &market, &native).await?;
-                    prunable = true;
                 }
+                // The marker is the fact the bar count cannot carry: this exact window was
+                // fetched. Recorded after the rows are written, and for an empty answer too —
+                // a closed holiday window is a fact, not a cache miss. A window reaching past
+                // the tape's retention is not marked: its oldest rows are about to be pruned.
+                if let Some(window) = window.filter(|window| window.from > retention_start) {
+                    let rows = i64::try_from(native.len()).unwrap_or(i64::MAX);
+                    if let Err(error) = self
+                        .store
+                        .record_intraday_window_pull(
+                            &market,
+                            symbol,
+                            window.from,
+                            window.to,
+                            rows,
+                            "eodhd",
+                        )
+                        .await
+                    {
+                        // The bars are still the answer; the next request will refetch this
+                        // window and try to record it again.
+                        tracing::warn!(
+                            "intraday window marker for {symbol} {}..{} not recorded ({error})",
+                            window.from,
+                            window.to
+                        );
+                    }
+                }
+                pulled = true;
                 fetched.push(symbol.clone());
                 aggregate(&native, timeframe, zone_of)
             };
@@ -1963,13 +2053,24 @@ impl Products {
             );
         }
 
-        if prunable {
+        if pulled {
             let cutoff = now - Duration::days(self.settings.intraday_retention_days.max(1));
             match self.store.prune_intraday(cutoff).await {
                 Ok(0) => {}
-                Ok(deleted) => tracing::info!("intraday tape: pruned {deleted} row(s) before {cutoff}"),
+                Ok(deleted) => {
+                    tracing::info!("intraday tape: pruned {deleted} row(s) before {cutoff}")
+                }
                 // The prune is hygiene, not the answer: a failure is logged and the bars stand.
                 Err(error) => tracing::warn!("intraday tape prune failed ({error})"),
+            }
+            // A marker is evidence only while the rows it attests are still owned. Deleting the
+            // markers at the same edge keeps a pruned window from being served as complete.
+            match self.store.prune_intraday_window_pulls(retention_start).await {
+                Ok(0) => {}
+                Ok(deleted) => tracing::info!(
+                    "intraday window markers: pruned {deleted} row(s) with FromDate <= {retention_start}"
+                ),
+                Err(error) => tracing::warn!("intraday window-marker prune failed ({error})"),
             }
         }
 
@@ -1987,20 +2088,24 @@ impl Products {
         })
     }
 
-    /// One symbol's native 5m bars from the vendor, inside the timeframe's window.
+    /// One symbol's native 5m bars from the vendor, over the span the request settled on.
     async fn fetch_intraday(
         &self,
         client: &Arc<EodhdClient>,
         symbol: &str,
         market: &str,
         timeframe: Timeframe,
-        limit: i64,
+        range: (i64, i64),
     ) -> Result<Vec<IntradayRow>, ProductError> {
-        let days = timeframe.window_days(limit);
-        let end = self.clock.now_utc().timestamp();
-        let start = end - days * 86_400;
+        let (start, end) = range;
         let payload = client
-            .intraday(symbol, Some(market), timeframe.vendor_interval(), start, end)
+            .intraday(
+                symbol,
+                Some(market),
+                timeframe.vendor_interval(),
+                start,
+                end,
+            )
             .await
             .map_err(provider_refusal)?;
         let rows = intraday_rows(payload);
@@ -2071,7 +2176,11 @@ impl Products {
                 BulkDateKey::Session(date) => *date,
             };
 
-            let marked = self.store.bulk_pull_marker(&market, session).await?.is_some();
+            let marked = self
+                .store
+                .bulk_pull_marker(&market, session)
+                .await?
+                .is_some();
             if !marked {
                 if !allow_fetch {
                     return Err(MarketDataError::new(
@@ -2145,9 +2254,7 @@ impl Products {
 
         let writes: Vec<DailyBarWrite> = rows
             .iter()
-            .filter_map(|raw| {
-                crate::jobs::daily::row_from_bulk(raw, resolved, market, None)
-            })
+            .filter_map(|raw| crate::jobs::daily::row_from_bulk(raw, resolved, market, None))
             .collect();
         let written = writes.len();
         if !writes.is_empty() {
@@ -2162,7 +2269,12 @@ impl Products {
         let complete = bulk_pull_is_complete(written, baseline);
         if complete {
             self.store
-                .record_bulk_pull(market, resolved, i64::try_from(written).unwrap_or(i64::MAX), "eodhd")
+                .record_bulk_pull(
+                    market,
+                    resolved,
+                    i64::try_from(written).unwrap_or(i64::MAX),
+                    "eodhd",
+                )
                 .await?;
         } else {
             tracing::warn!(
@@ -2292,12 +2404,7 @@ fn screener_rows(body: Value) -> Result<Vec<Value>, ProductError> {
 /// become the same root. A symbol the renderer cannot place is reported as missing rather than
 /// filed under a guessed venue.
 fn profile_root(symbol: &str, market: &str) -> Option<String> {
-    let ticker = symbol_for_provider(
-        symbol,
-        AssetClass::Shares,
-        Some(market),
-        ProviderId::Eodhd,
-    )?;
+    let ticker = symbol_for_provider(symbol, AssetClass::Shares, Some(market), ProviderId::Eodhd)?;
     let suffix = format!(".{market}");
     Some(ticker.strip_suffix(&suffix).unwrap_or(&ticker).to_string())
 }
@@ -2307,11 +2414,7 @@ fn profile_root(symbol: &str, market: &str) -> Option<String> {
 /// A provider failure is this symbol's `error`, not the batch's. A row whose `code` does not
 /// match is not a profile: the vendor keeps one row per listing, so a code can answer with
 /// several rows and the first matching one is the listing that was asked about.
-fn profile_entry(
-    root: &str,
-    market: &str,
-    answer: Result<Value, ProviderFailure>,
-) -> ProfileEntry {
+fn profile_entry(root: &str, market: &str, answer: Result<Value, ProviderFailure>) -> ProfileEntry {
     let mut entry = ProfileEntry {
         symbol: root.to_string(),
         exchange: market.to_string(),
@@ -2385,6 +2488,76 @@ fn currency_code(raw: &str) -> Option<String> {
 /// The date part of a vendor timestamp (`2026-11-11T00:00:00` -> `2026-11-11`).
 fn date_prefix(raw: &str) -> String {
     raw.trim().split('T').next().unwrap_or_default().to_string()
+}
+
+/// The window a request means, with both ends made concrete.
+///
+/// `to` defaults to today at the exchange and `from` to the span the vendor fetch would have used
+/// for `limit` buckets anyway. Naming only `to` is therefore the scroll-back primitive: the
+/// newest `limit` buckets ending at that session. Naming neither keeps the old behaviour — the
+/// newest bars the tape holds — and returns `None` so the read stays unbounded.
+fn normalise_window(
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    timeframe: Timeframe,
+    limit: i64,
+    today: NaiveDate,
+) -> Result<Option<SessionWindow>, ProductError> {
+    if from.is_none() && to.is_none() {
+        return Ok(None);
+    }
+    let to = to.unwrap_or(today);
+    // The inferred `from` is a lookback in days, but the window is inclusive at both ends: a
+    // 600-day lookback is a 601-day window, which the vendor refuses. Two days of headroom
+    // also keeps a fall-back DST hour inside the ceiling. An explicit `from` is the caller's
+    // choice, so only the inferred edge is capped.
+    let lookback = timeframe.window_days(limit).min(VENDOR_MAX_WINDOW_DAYS - 2);
+    let from = from.unwrap_or_else(|| to - Duration::days(lookback));
+    if from > to {
+        return Err(
+            MarketDataError::bad_request("bad-window", "`from` must not be after `to`").into(),
+        );
+    }
+    Ok(Some(SessionWindow { from, to }))
+}
+
+/// The half-open UTC span covering a session window in the exchange's own zone.
+///
+/// Both ends are local midnight: the first day's, and the midnight after the last day. A New York
+/// session runs past midnight UTC, so a range bounded by UTC dates would cut part of it away;
+/// bounding by the exchange's dates and converting keeps whole sessions whole. It also puts the
+/// read's first row on a session boundary, which is exactly where the session-anchored
+/// aggregation wants to start.
+fn utc_span(window: SessionWindow, zone: Tz) -> UtcSpan {
+    let midnight = NaiveTime::from_hms_opt(0, 0, 0).expect("midnight is a real time");
+    UtcSpan {
+        from: local_at(window.from, midnight, zone).naive_utc(),
+        to: local_at(window.to + Duration::days(1), midnight, zone).naive_utc(),
+    }
+}
+
+/// The span to ask the vendor for, in its own units: epoch seconds, both ends the bar's opening.
+///
+/// Derived once per request rather than per symbol, because every symbol in a batch pages the
+/// same window. A paged request asks for that window; an unbounded one asks for the trailing span
+/// [`Timeframe::window_days`] has always used, measured from the caller's request instant rather
+/// than a fresh clock read, so the fetch and the bars derived from it stand on one instant.
+fn vendor_range(
+    span: Option<UtcSpan>,
+    timeframe: Timeframe,
+    limit: i64,
+    now: NaiveDateTime,
+) -> (i64, i64) {
+    match span {
+        Some(span) => (
+            span.from.and_utc().timestamp(),
+            span.to.and_utc().timestamp(),
+        ),
+        None => {
+            let end = now.and_utc().timestamp();
+            (end - timeframe.window_days(limit) * 86_400, end)
+        }
+    }
 }
 
 /// Whether the stored tape was fetched recently enough to answer.
@@ -2589,11 +2762,23 @@ fn cached_from_row(row: &PriceRow) -> CachedPrice {
 }
 
 /// The public quote shape, from a cache row.
+///
+/// The two ages measure two different events and are never interchangeable: `age_seconds` is
+/// how long ago *this service* observed the price, `as_of_age_seconds` is how long ago the
+/// *vendor's* exchange observed it. `as_of` is the vendor's own stamp and is passed through
+/// untouched, so a caller who wants the raw observation still has it.
+///
+/// Both ages are floored at zero. A stamp ahead of this service's clock — vendor skew, or a row
+/// written by another process — is not a quote that is older than never, and a negative age is
+/// a number no caller can act on. The floor is applied here, at the boundary, and never to the
+/// stored timestamp.
 fn quote_payload(stored: &CachedPrice, now: NaiveDateTime) -> QuotePayload {
     let age = stored
         .fetched_at
-        .map(|fetched_at| seconds_between(now, fetched_at));
-    let as_of_age = stored.as_of.map(|as_of| seconds_between(now, as_of));
+        .map(|fetched_at| seconds_between(now, fetched_at).max(0.0));
+    let as_of_age = stored
+        .as_of
+        .map(|as_of| seconds_between(now, as_of).max(0.0));
     QuotePayload {
         symbol: Some(stored.symbol.clone()),
         exchange: Some(stored.exchange.clone()),
@@ -2730,6 +2915,23 @@ mod tests {
     fn the_history_window_is_seven_days_for_every_five_sessions_plus_margin() {
         assert_eq!(history_window_days(560), 824);
         assert_eq!(history_window_days(5), 47);
+    }
+
+    #[test]
+    fn a_window_inferred_from_its_end_stays_inside_the_vendor_depth() {
+        // `to` alone is the scroll-back primitive. Its inferred `from` is inclusive, so the
+        // widest 4h request must not turn the vendor's 600-day ceiling into a 601-day window.
+        let to = NaiveDate::from_ymd_opt(2026, 7, 20).unwrap();
+        let window = normalise_window(None, Some(to), Timeframe::FourHour, 500, to)
+            .unwrap()
+            .unwrap();
+        assert_eq!(window.to, to);
+        let span = utc_span(window, chrono_tz::America::New_York);
+        assert!(
+            (span.to - span.from).num_seconds() <= VENDOR_MAX_WINDOW_DAYS * 86_400,
+            "{} is wider than the vendor's ceiling",
+            (span.to - span.from).num_days()
+        );
     }
 
     #[test]

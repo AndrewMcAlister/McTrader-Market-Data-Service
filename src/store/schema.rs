@@ -103,6 +103,21 @@ mod tests {
         assert!(SCHEMA_SQL.contains("dbo.IndicatorCache"));
         assert!(SCHEMA_SQL.contains("dbo.IntradayBar5Min"));
         assert!(SCHEMA_SQL.contains("dbo.BulkSnapshotPull"));
+        assert!(SCHEMA_SQL.contains("dbo.IntradayWindowPull"));
+    }
+
+    #[test]
+    fn the_window_pull_marker_is_keyed_by_its_window() {
+        let after = SCHEMA_SQL
+            .split("CREATE TABLE dbo.IntradayWindowPull")
+            .nth(1)
+            .expect("the IntradayWindowPull CREATE");
+        let body = &after[..after.find(");").expect("the table's closing")];
+        assert!(body.contains("PK_IntradayWindowPull PRIMARY KEY CLUSTERED"));
+        assert!(body.contains("(Exchange, SymbolCode, FromDate, ToDate)"));
+        // The marker is evidence for a window, so the window's dates are part of the key.
+        assert!(body.contains("FromDate   date"));
+        assert!(body.contains("ToDate     date"));
     }
 
     #[test]

@@ -32,9 +32,10 @@ use mmds::products::Products;
 use mmds::providers::base::{Provider, ProviderBar, ProviderQuote, WholeMarketQuotes};
 use mmds::providers::router::ProviderRouter;
 use mmds::refresh::{bulk_request_type, RefreshFailure, RefreshJobs, RefreshStore, RefreshVendor};
+use mmds::store::intraday::IntradayWindowPull;
 use mmds::store::models::{
     CachedPrice, DailyBarWrite, IndicatorWrite, IntradayBarWrite, Movers, PriceRow, SeriesKey,
-    SessionSymbolCount, StoredBar, StoredIndicator, StoredIntradayBar, UsageSummary,
+    SessionSymbolCount, StoredBar, StoredIndicator, StoredIntradayBar, UsageSummary, UtcSpan,
 };
 use mmds::store::{
     BulkPullRepository, DailyBarRepository, IndicatorRepository, IntradayRepository,
@@ -147,6 +148,8 @@ struct State {
     /// `(exchange, symbol) -> (instant -> bar)`, keyed the way `IntradayBar5Min` is.
     intraday: HashMap<(String, String), BTreeMap<NaiveDateTime, StoredIntradayBar>>,
     intraday_writes: usize,
+    /// `(exchange, symbol, from, to) -> the pull that covered that exact window`.
+    intraday_pulls: HashMap<(String, String, NaiveDate, NaiveDate), IntradayWindowPull>,
     /// `(market, session) -> the row count a completed pull wrote`.
     bulk_pulls: HashMap<(String, NaiveDate), i64>,
     /// What a write stamps on `FetchedUtc`. The real table uses `SYSUTCDATETIME()`; a fake with
@@ -382,6 +385,37 @@ impl FakeStore {
 
     pub fn intraday_writes(&self) -> usize {
         self.state().intraday_writes
+    }
+
+    /// Record a completed intraday window pull, as an earlier process would have left it.
+    pub fn seed_intraday_pull(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        from: NaiveDate,
+        to: NaiveDate,
+        rows: i64,
+    ) {
+        let mut state = self.state();
+        let pulled_at = state.now;
+        state.intraday_pulls.insert(
+            (exchange.to_string(), symbol.to_uppercase(), from, to),
+            IntradayWindowPull { rows, pulled_at },
+        );
+    }
+
+    /// The marker for one exact window, or `None` when no pull is recorded.
+    pub fn intraday_pull(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Option<IntradayWindowPull> {
+        self.state()
+            .intraday_pulls
+            .get(&(exchange.to_string(), symbol.to_uppercase(), from, to))
+            .cloned()
     }
 
     /// Record a completed whole-market pull, as an earlier process would have left it.
@@ -649,9 +683,7 @@ impl DailyBarRepository for FakeStore {
             .iter()
             .filter(|((row_exchange, _), _)| row_exchange == exchange)
             .filter_map(|((_, symbol), bucket)| {
-                bucket
-                    .get(&session)
-                    .map(|row| (symbol.clone(), row.close))
+                bucket.get(&session).map(|row| (symbol.clone(), row.close))
             })
             .collect())
     }
@@ -664,6 +696,7 @@ impl IntradayRepository for FakeStore {
         exchange: &str,
         symbol: &str,
         limit: i64,
+        span: Option<UtcSpan>,
     ) -> Result<Vec<StoredIntradayBar>, StoreError> {
         let state = self.state();
         let take = usize::try_from(limit.max(0)).unwrap_or(usize::MAX);
@@ -671,7 +704,15 @@ impl IntradayRepository for FakeStore {
             .intraday
             .get(&(exchange.to_string(), symbol.trim().to_uppercase()))
             .map(|bucket| {
-                let all: Vec<StoredIntradayBar> = bucket.values().cloned().collect();
+                // Ascending by TsUtc, then bounded, then the newest `limit` of what survives —
+                // the same order the SQL applies, so a test cannot pass by accident.
+                let all: Vec<StoredIntradayBar> = bucket
+                    .values()
+                    .filter(|bar| {
+                        span.is_none_or(|span| bar.ts_utc >= span.from && bar.ts_utc < span.to)
+                    })
+                    .cloned()
+                    .collect();
                 let start = all.len().saturating_sub(take);
                 all[start..].to_vec()
             })
@@ -725,6 +766,53 @@ impl IntradayRepository for FakeStore {
         }
         Ok(deleted)
     }
+
+    async fn intraday_window_pull(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<Option<IntradayWindowPull>, StoreError> {
+        Ok(self
+            .state()
+            .intraday_pulls
+            .get(&(exchange.to_string(), symbol.trim().to_uppercase(), from, to))
+            .cloned())
+    }
+
+    async fn record_intraday_window_pull(
+        &self,
+        exchange: &str,
+        symbol: &str,
+        from: NaiveDate,
+        to: NaiveDate,
+        rows: i64,
+        _provider: &str,
+    ) -> Result<(), StoreError> {
+        let mut state = self.state();
+        let pulled_at = state.now;
+        state.intraday_pulls.insert(
+            (exchange.to_string(), symbol.trim().to_uppercase(), from, to),
+            IntradayWindowPull { rows, pulled_at },
+        );
+        Ok(())
+    }
+
+    async fn prune_intraday_window_pulls(&self, before: NaiveDate) -> Result<usize, StoreError> {
+        let mut state = self.state();
+        let stale: Vec<(String, String, NaiveDate, NaiveDate)> = state
+            .intraday_pulls
+            .keys()
+            .filter(|(_, _, from, _)| *from <= before)
+            .cloned()
+            .collect();
+        let deleted = stale.len();
+        for key in stale {
+            state.intraday_pulls.remove(&key);
+        }
+        Ok(deleted)
+    }
 }
 
 #[async_trait]
@@ -750,14 +838,14 @@ impl BulkPullRepository for FakeStore {
         Ok(state
             .bulk_pulls
             .iter()
-            .filter(|((row_market, row_session), _)| {
-                row_market == market && *row_session < session
-            })
+            .filter(|((row_market, row_session), _)| row_market == market && *row_session < session)
             .max_by_key(|((_, row_session), _)| *row_session)
-            .map(|((_, row_session), rows)| mmds::store::bulk::BulkPullMarker {
-                session: *row_session,
-                rows: *rows,
-            }))
+            .map(
+                |((_, row_session), rows)| mmds::store::bulk::BulkPullMarker {
+                    session: *row_session,
+                    rows: *rows,
+                },
+            ))
     }
 
     async fn record_bulk_pull(
@@ -891,7 +979,11 @@ pub struct FakeProvider {
     whole_market: Mutex<Vec<ProviderQuote>>,
     quote_price: f64,
     previous_close: f64,
-    as_of: NaiveDateTime,
+    as_of: Mutex<NaiveDateTime>,
+    /// A clock to move forward while a quote is in flight, standing in for the vendor's round
+    /// trip. A fake that answers instantly cannot catch a clock read taken on the wrong side of
+    /// a fetch.
+    latency: Mutex<Option<(Arc<TestClock>, i64)>>,
 }
 
 impl FakeProvider {
@@ -909,10 +1001,45 @@ impl FakeProvider {
             whole_market: Mutex::new(Vec::new()),
             quote_price: 100.0,
             previous_close: 98.0,
-            as_of: date(2026, 10, 29)
-                .and_hms_opt(20, 0, 0)
-                .expect("the observation time is real"),
+            as_of: Mutex::new(
+                date(2026, 10, 29)
+                    .and_hms_opt(20, 0, 0)
+                    .expect("the observation time is real"),
+            ),
+            latency: Mutex::new(None),
         }
+    }
+
+    /// Make every quote move `clock` forward by `seconds` before it answers.
+    ///
+    /// The vendor's round trip is the only thing that separates the instant a request reads the
+    /// clock from the instant a fetched row is stamped, so a test that wants to pin the age of a
+    /// fresh quote has to make that gap real rather than assume it away.
+    pub fn delay_quote_by(&self, clock: &Arc<TestClock>, seconds: i64) {
+        *self
+            .latency
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((clock.clone(), seconds));
+    }
+
+    /// Moves the clock forward the way a real round trip would, when a test has armed one.
+    fn spend_latency(&self) {
+        let in_flight = self
+            .latency
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some((clock, seconds)) = in_flight {
+            clock.advance_seconds(seconds);
+        }
+    }
+
+    /// The observation time to stamp an answer with.
+    fn observed_as_of(&self) -> NaiveDateTime {
+        *self
+            .as_of
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn set_quote_failure(&self, fail: bool) {
@@ -940,6 +1067,17 @@ impl FakeProvider {
             .whole_market
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = quotes;
+    }
+
+    /// The observation time every quote will carry.
+    ///
+    /// EODHD stamps this itself. It is not our clock, and it is allowed to disagree with it -
+    /// including from slightly ahead, which is what makes an age measured against it negative.
+    pub fn set_as_of(&self, as_of: NaiveDateTime) {
+        *self
+            .as_of
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = as_of;
     }
 
     pub fn quote_calls(&self) -> usize {
@@ -1007,6 +1145,7 @@ impl Provider for FakeProvider {
         _exchange: Option<&str>,
     ) -> Result<Option<ProviderQuote>, ProviderFailure> {
         self.quote_calls.fetch_add(1, Ordering::Relaxed);
+        self.spend_latency();
         if self.quote_failure.load(Ordering::Relaxed) {
             return Err(ProviderFailure::new("http-error", "404", Some(404)));
         }
@@ -1015,7 +1154,7 @@ impl Provider for FakeProvider {
             price: self.quote_price,
             provider: self.name.to_string(),
             previous_close: Some(self.previous_close),
-            as_of: Some(self.as_of),
+            as_of: Some(self.observed_as_of()),
             currency: None,
             raw_ticker: Some(format!("{symbol}.US")),
             volume: 1_000,
@@ -1048,6 +1187,7 @@ impl WholeMarketQuotes for FakeProvider {
         _exchange: Option<&str>,
     ) -> Result<Vec<ProviderQuote>, ProviderFailure> {
         self.whole_market_calls.fetch_add(1, Ordering::Relaxed);
+        self.spend_latency();
         Ok(self
             .whole_market
             .lock()

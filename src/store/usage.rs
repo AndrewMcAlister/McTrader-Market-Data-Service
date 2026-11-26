@@ -22,9 +22,7 @@ use crate::usage::{today_local, TariffRow};
 use super::connection::SqlServerStore;
 use super::error::{is_duplicate_key_error, StoreError};
 use super::models::{UsageByCaller, UsageByRequestType, UsageSummary};
-use super::query::{
-    bind, integer, query_rows, required_integer, required_text, text, SqlParam,
-};
+use super::query::{bind, integer, query_rows, required_integer, required_text, text, SqlParam};
 
 /// Add one batch of calls to the ledger, creating today's row when it is absent.
 ///

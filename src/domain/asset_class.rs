@@ -158,7 +158,11 @@ mod tests {
         assert_eq!(AssetClass::parse_strict(""), None);
         assert_eq!(AssetClass::parse_strict("   "), None);
         for (spelling, class) in ASSET_CLASS_SPELLINGS {
-            assert_eq!(AssetClass::parse_strict(spelling), Some(*class), "{spelling}");
+            assert_eq!(
+                AssetClass::parse_strict(spelling),
+                Some(*class),
+                "{spelling}"
+            );
             assert_eq!(AssetClass::parse(spelling), *class, "{spelling}");
         }
     }

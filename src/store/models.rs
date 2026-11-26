@@ -134,6 +134,16 @@ pub struct IntradayBarWrite {
     pub adjusted: bool,
 }
 
+/// A half-open span `[from, to)` of naive UTC instants, the bound an intraday read takes.
+///
+/// Half-open because the caller thinks in sessions and the tape thinks in instants: to include a
+/// session that runs past midnight UTC, the span ends at the midnight *after* it. The products
+/// layer derives both ends from the exchange's own zone, so the SQL never has to know one exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UtcSpan {
+    pub from: NaiveDateTime,
+    pub to: NaiveDateTime,
+}
 
 /// One cached indicator row.
 #[derive(Debug, Clone, PartialEq)]

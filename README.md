@@ -17,6 +17,7 @@ McTrader      ─┘        │
                         ├── DailySnapshot      (daily bars, one row per symbol-session)
                         ├── IndicatorCache     (precomputed ATR)
                         ├── IntradayBar5Min    (the owned 5-minute tape)
+                        ├── IntradayWindowPull (which intraday paging windows are complete)
                         ├── BulkSnapshotPull   (which whole-market sessions are complete)
                         └── mmds-daily ──▶ /eod-bulk-last-day ──▶ DailySnapshot
 ```
@@ -401,7 +402,7 @@ Smoothing is the same story: `simple` is what both stop books use (so it is the 
 
 ## Data model
 
-Five tables the service owns, created by `sql/001_schema.sql`, in the database
+Six tables the service owns, created by `sql/001_schema.sql`, in the database
 `MDS_DATABASE` points at (`Market_Data` today), plus the clock's exchange reference.
 The script names no database, so a rename is config, not migration. The SQL scripts are shared
 verbatim with the Python reference — a database prepared for one is prepared for the other.
@@ -412,15 +413,19 @@ verbatim with the Python reference — a database prepared for one is prepared f
 | `DailySnapshot` | symbol × exchange × session | daily OHLCV, appended once per session per exchange |
 | `IndicatorCache` | symbol × exchange | precomputed ATR 14/20/22/26/50 for one exchange's series |
 | `IntradayBar5Min` | symbol × exchange × 5-minute bar | the owned intraday tape: native 5m rows only, unadjusted, pruned to `MDS_INTRADAY_RETENTION_DAYS` |
+| `IntradayWindowPull` | symbol × exchange × `from`..`to` | one row per **completed** intraday pull — the marker `/bars/intraday` reads for a window narrower than `limit`, pruned with the tape |
 | `BulkSnapshotPull` | market × session | one row per **completed** whole-market pull — the completeness marker `/bars/bulk` reads |
 | `Exchanges` | one row per exchange | `Code`, `Timezone`, `Opens`, `Closes` in the exchange's own local time; copied from `McTrader_Live.dbo.Exchanges` by `mmds-tool copy-exchanges` and read by the market clock |
 
-The last two arrived with the egress routes. `IntradayBar5Min` stores only the vendor's native
-5-minute rows: the 15m/30m/1h/4h bars are derived on read, so a derived bar can never disagree
-with the bars it came from. `BulkSnapshotPull` exists because a row in `DailySnapshot` says "this
-symbol traded that day", not "this market was fully pulled that day" — and the latest session can
-be a partial write (1,881 rows against ~27,714), which would silently change every derived return
-read from it.
+The egress tables arrived with the egress routes. `IntradayBar5Min` stores only the vendor's
+native 5-minute rows: the 15m/30m/1h/4h bars are derived on read, so a derived bar can never
+disagree with the bars it came from. `BulkSnapshotPull` exists because a row in `DailySnapshot`
+says "this symbol traded that day", not "this market was fully pulled that day" — and the latest
+session can be a partial write (1,881 rows against ~27,714), which would silently change every
+derived return read from it. `IntradayWindowPull` carries the same idea to page grain: a window
+narrower than `limit` holds fewer buckets than were asked for even after a complete pull, so a
+bar count cannot say whether the page is whole. The marker records the exact window a pull
+covered, empty holiday answers included, and is pruned with the tape.
 
 The market clock reads the exchange hours from `dbo.Exchanges`, not from
 `data/clock.json`. The JSON keeps the broker table, the asset-class rules and the

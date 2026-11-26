@@ -43,7 +43,14 @@ pub const SCREENER_FIELDS: &[&str] = &[
 ];
 
 /// The text fields: `=` and `in` only. A comparison operator on text is HTTP 422.
-const TEXT_FIELDS: &[&str] = &["code", "name", "exchange", "sub_exchange", "sector", "industry"];
+const TEXT_FIELDS: &[&str] = &[
+    "code",
+    "name",
+    "exchange",
+    "sub_exchange",
+    "sector",
+    "industry",
+];
 
 /// The operators a numeric field accepts.
 ///
@@ -353,14 +360,20 @@ pub fn parse_sort(raw: Option<&str>) -> Result<Option<String>, MarketDataError> 
         return Ok(None);
     };
     let Some((field, direction)) = raw.split_once('.') else {
-        return Err(invalid_sort(raw, "it needs a direction, as in `<field>.asc` or `<field>.desc`"));
+        return Err(invalid_sort(
+            raw,
+            "it needs a direction, as in `<field>.asc` or `<field>.desc`",
+        ));
     };
     let field = field.trim();
     let direction = direction.trim().to_lowercase();
     if direction != "asc" && direction != "desc" {
         return Err(invalid_sort(
             raw,
-            &format!("{} is not a direction; use asc or desc", py_repr(&direction)),
+            &format!(
+                "{} is not a direction; use asc or desc",
+                py_repr(&direction)
+            ),
         ));
     }
     if DERIVED_FIELDS.contains(&field) {
@@ -389,10 +402,7 @@ pub fn parse_sort(raw: Option<&str>) -> Result<Option<String>, MarketDataError> 
 fn invalid_sort(raw: &str, why: &str) -> MarketDataError {
     refuse(
         "invalid-sort",
-        format!(
-            "{} is not a sort; {why}",
-            py_repr(raw.trim())
-        ),
+        format!("{} is not a sort; {why}", py_repr(raw.trim())),
     )
 }
 

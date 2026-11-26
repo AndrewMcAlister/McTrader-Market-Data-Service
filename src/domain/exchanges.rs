@@ -266,7 +266,9 @@ mod tests {
     fn the_us_venue_vocabulary_resolves_to_the_us_market() {
         // McTrader's per-venue US loop and its watchlist service name these; a screener that
         // refused BATS would be refusing a live caller's ordinary request.
-        for venue in ["US", "NASDAQ", "NYSE", "AMEX", "NYSEARCA", "ARCA", "BATS", "IEX"] {
+        for venue in [
+            "US", "NASDAQ", "NYSE", "AMEX", "NYSEARCA", "ARCA", "BATS", "IEX",
+        ] {
             assert_eq!(exchange_for(venue).unwrap(), "US", "{venue}");
         }
         for venue in ["AU", "ASX", "AX", "AUS"] {

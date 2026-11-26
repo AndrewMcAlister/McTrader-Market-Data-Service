@@ -13,13 +13,14 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
-use crate::products::{AtrRequest, IntradayRequest as IntradayBatch};
+use crate::products::{AtrRequest, IntradayRequest};
 use crate::usage::with_caller;
 
 use super::dto::{
-    require_asset_class, require_between, require_bulk_dates, require_country, require_sessions,
-    require_symbols, require_timeframe, AtrRequestBody, BarsRequestBody, BulkBody, IntradayBody,
-    PriceQuery, PricesRequest, INTRADAY_LIMIT_DEFAULT, INTRADAY_LIMIT_MAX,
+    require_asset_class, require_between, require_bulk_dates, require_country,
+    require_ordered_window, require_session_date, require_sessions, require_symbols,
+    require_timeframe, AtrRequestBody, BarsRequestBody, BulkBody, IntradayBody, PriceQuery,
+    PricesRequest, INTRADAY_LIMIT_DEFAULT, INTRADAY_LIMIT_MAX,
 };
 use super::errors::ApiError;
 use super::request::caller;
@@ -35,8 +36,7 @@ pub async fn get_price(
         Ok(country) => country,
         Err(error) => return error.into_response(),
     };
-    let asset_class = match require_asset_class(query.asset_class.as_deref())
-    {
+    let asset_class = match require_asset_class(query.asset_class.as_deref()) {
         Ok(asset_class) => asset_class,
         Err(error) => return error.into_response(),
     };
@@ -75,8 +75,7 @@ pub async fn post_prices(
         Ok(country) => country,
         Err(error) => return error.into_response(),
     };
-    let asset_class = match require_asset_class(body.asset_class.as_deref())
-    {
+    let asset_class = match require_asset_class(body.asset_class.as_deref()) {
         Ok(asset_class) => asset_class,
         Err(error) => return error.into_response(),
     };
@@ -115,8 +114,7 @@ pub async fn post_atr(
         Ok(country) => country,
         Err(error) => return error.into_response(),
     };
-    let asset_class = match require_asset_class(body.asset_class.as_deref())
-    {
+    let asset_class = match require_asset_class(body.asset_class.as_deref()) {
         Ok(asset_class) => asset_class,
         Err(error) => return error.into_response(),
     };
@@ -164,8 +162,7 @@ pub async fn post_bars(
         Ok(country) => country,
         Err(error) => return error.into_response(),
     };
-    let asset_class = match require_asset_class(body.asset_class.as_deref())
-    {
+    let asset_class = match require_asset_class(body.asset_class.as_deref()) {
         Ok(asset_class) => asset_class,
         Err(error) => return error.into_response(),
     };
@@ -210,6 +207,17 @@ pub async fn post_intraday(
     if let Err(error) = require_between(1, INTRADAY_LIMIT_MAX, limit, &["body", "limit"]) {
         return error.into_response();
     }
+    let from = match require_session_date(body.from.as_deref(), &["body", "from"]) {
+        Ok(from) => from,
+        Err(error) => return error.into_response(),
+    };
+    let to = match require_session_date(body.to.as_deref(), &["body", "to"]) {
+        Ok(to) => to,
+        Err(error) => return error.into_response(),
+    };
+    if let Err(error) = require_ordered_window(from, to) {
+        return error.into_response();
+    }
     let country = match require_country(body.country_code.as_deref(), &["body", "country_code"]) {
         Ok(country) => country,
         Err(error) => return error.into_response(),
@@ -220,13 +228,15 @@ pub async fn post_intraday(
             return Err(ApiError::vendor_unavailable());
         };
         products
-            .intraday(IntradayBatch {
+            .intraday(IntradayRequest {
                 symbols: &body.symbols,
                 timeframe,
                 limit,
                 allow_fetch: body.allow_fetch,
                 exchange: body.exchange.as_deref(),
                 country_code: Some(country.key),
+                from,
+                to,
             })
             .await
             .map_err(ApiError::from)

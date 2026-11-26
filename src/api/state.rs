@@ -17,11 +17,11 @@ use std::sync::{Arc, RwLock};
 use chrono::DateTime;
 
 use crate::clock::{Clock, MarketClock};
-use crate::collector::{Collector, StoreRefresh};
+use crate::collector::{Collector, ScheduledDaily, StoreRefresh};
 use crate::config::Settings;
 use crate::products::ProductsStore;
 use crate::refresh::{RefreshGate, RefreshStore};
-use crate::schedule::{MarketRunner, RefreshScheduler, SessionSchedule, MARKETS};
+use crate::schedule::{DailyRunner, MarketRunner, RefreshScheduler, SessionSchedule, MARKETS};
 use crate::secrets::EodhdKeyStore;
 use crate::store::prices::PriceRepository;
 use crate::store::MarketDataStore;
@@ -211,12 +211,14 @@ impl Shared {
         let runner: Arc<dyn MarketRunner> = Arc::new(Collector::new(
             products,
             price_repository,
-            refresh,
+            refresh.clone(),
             self.clock.clone(),
             schedule.clone(),
             settings.schedule_price_universe,
         ));
-        let scheduler = Arc::new(RefreshScheduler::new(schedule, runner, MARKETS.to_vec()));
+        let daily: Arc<dyn DailyRunner> = Arc::new(ScheduledDaily::new(refresh));
+        let scheduler =
+            Arc::new(RefreshScheduler::new(schedule, runner, MARKETS.to_vec()).with_daily(daily));
         self.set_scheduler(scheduler.clone());
         if settings.schedule_enabled {
             scheduler.start(tick_seconds);

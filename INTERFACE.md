@@ -310,7 +310,8 @@ Completed daily bars.
 | `adjusted` | whether `c` is split-adjusted |
 | `cr` | the **unadjusted** close; `null` means not known (a `BarHourly` seed, or a row the 5-minute tape does not cover). Candle bodies and order prices read this, never `c` on a series that says adjusted. Filled in bulk from `Bar5Min` by `jobs.daily --fill-raw-close`, and per symbol by the `/bars` refresh |
 | `provider` | `cache` or the provider that answered (`eodhd`, `yahoo`, `binance`) |
-| `short_history` | symbols with fewer sessions than asked |
+| `short_history` | symbols whose served series is not whole: fewer sessions than asked, an end before the last completed session, or a row with no raw close |
+| `complete` | `true` only when `short_history` is empty. Never infer it from the row count: the database read is capped at `sessions`, so a series that ends last week still has the full count |
 
 A cache hit requires a raw close on every served row. If any is missing the service refreshes
 that symbol from the vendor once — one unit whatever the window — and the response's `fetched`
@@ -328,6 +329,13 @@ at `AU` is a different instrument from `AAPL` at `US`. An exchange with a short 
 `short_history` rather than borrowing the other exchange's bars.
 
 `allow_fetch: false` answers only from the database and never calls a vendor.
+
+A refresh that fails is retried after about a minute, not held back for the full hour that a
+successful one is: one transient vendor error must not suppress the symbol until the next
+session. When every provider either failed or declined and nothing at all could be served, the
+answer is **502 vendor** with the reasons in `detail` — an empty `200` would be
+indistinguishable from "these symbols have no history". A partial answer keeps the rows it has
+and names the failures in `short_history`.
 
 `asset_class` is optional and applies to the whole batch; absent means `shares`.
 
@@ -651,6 +659,42 @@ way to tell an automatic refresh from a manual one later.
 
 ---
 
+## 5b. `GET /schedule` — what the collection is doing
+
+One row per market, plus the schedule's own settings:
+
+| Field | Meaning |
+|---|---|
+| `enabled` | the background loop is running |
+| `last_tick_utc`, `last_error` | the last pass, and why collection last failed |
+| `offset_minutes`, `retry_minutes` | the fire time is open + `offset`; the retry follows by `retry` |
+| `markets[].state` | `done`, `waiting` or `manual-intervention` for the **quote** run |
+| `markets[].attempts[]` | `at`, `ok`, `status`, `detail` — at most two |
+| `markets[].daily` | the **post-close pull** for the session it names |
+
+`markets[].daily` is `{"session": "YYYY-MM-DD", "state", "attempts": [...]}`:
+
+| `daily.state` | Meaning |
+|---|---|
+| `idle` | no post-close pull is attached |
+| `waiting` | the session has settled and the pull has not succeeded yet |
+| `done` | the session was pulled and the answer was a successful status |
+| `skipped` | the process started more than six hours after the settlement, so the session is assumed already banked and nothing was spent |
+| `manual-intervention` | two attempts failed for this session; nothing more is tried |
+
+**Why a second pull exists.** The open + 45 quote run asks the vendor for "last day", which at that
+hour is the *previous* session — never the one that just traded. So a dated pull runs after the
+close: once the exchange's clock passes close + three hours (the same settlement margin a bar read
+waits for) and the retry allowance, the session is named explicitly (`?date=`), written, and retried
+once after `retry_minutes` if it fails. It costs the same 100 units as any bulk pull, so `daily.state`
+is the field to watch — `waiting` overnight means tonight's bar is not there yet, and `skipped` means
+the service will not know either way.
+
+`POST /schedule/run?market=US` runs the *quote* collection immediately and returns its result; it
+does not pull by date and does not touch `daily`.
+
+---
+
 ## 5. Operations
 
 | Endpoint | Purpose |
@@ -719,6 +763,8 @@ A provider that cannot serve an asset class is never asked — Binance is never 
 4. **Do not keep your own cache.** Prices live 300 s here, bars are keyed on the completed session,
    ATR is precomputed. A second cache with its own TTL will disagree after any restart.
 5. **`503 database-busy` is retryable.** It means the daily load held a lock; it clears in seconds.
+   The store already re-sends a statement that loses to a lock timeout (1222) or a deadlock (1205)
+   twice with a short jittered backoff, so a 503 means three sends in a row lost — wait, then ask.
 6. **Symbol format:** every request names its market with `country_code` (`US` or `AU`); the
    symbol may be bare (`AAPL`) or already-suffixed (`AAPL.US`). A suffix must agree with the
    stated country (`CBA.AU` with `country_code: "AU"` is ASX data; with `US` it is

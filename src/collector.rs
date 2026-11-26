@@ -27,7 +27,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{json, Map, Value};
 
 use crate::clock::{iso_utc, Clock};
@@ -40,7 +40,9 @@ use crate::refresh::{
     refresh_daily_bars, RefreshFailure, RefreshGate, RefreshJobs, RefreshOutcome, RefreshRequest,
     RefreshStatus, RefreshStore, RefreshVendor,
 };
-use crate::schedule::{MarketRun, MarketRunner, MarketWindow, SessionSchedule, MARKETS};
+use crate::schedule::{
+    DailyRunner, MarketRun, MarketRunner, MarketWindow, SessionSchedule, MARKETS,
+};
 use crate::store::prices::PriceRepository;
 
 /// The breadth floor the derived universe uses, in settled sessions.
@@ -156,6 +158,87 @@ impl DailyRefresh for StoreRefresh {
             },
         )
         .await
+    }
+}
+
+impl StoreRefresh {
+    /// Pull one named session, after its close.
+    ///
+    /// The explicit date is what makes this different from the open + 45 pull: that one asks
+    /// the vendor for "last day", which at that hour is the *previous* session, so the bar for
+    /// the session that just closed would otherwise wait until the next open. Naming the
+    /// session also makes a retry idempotent — it cannot drift onto a later date.
+    pub async fn refresh_session(
+        &self,
+        market: &str,
+        session: NaiveDate,
+    ) -> Result<RefreshOutcome, RefreshFailure> {
+        refresh_daily_bars(
+            self.store.as_ref(),
+            self.vendor.as_deref(),
+            self.jobs.as_ref(),
+            &self.settings,
+            &self.gate,
+            self.clock.as_ref(),
+            RefreshRequest {
+                market: market.to_string(),
+                session_date: Some(session),
+                force: false,
+                include_indicators: true,
+            },
+        )
+        .await
+    }
+}
+
+/// The post-close pull as the scheduler sees it: one session, mapped to a run result.
+pub struct ScheduledDaily {
+    refresh: Arc<StoreRefresh>,
+}
+
+impl ScheduledDaily {
+    pub fn new(refresh: Arc<StoreRefresh>) -> Self {
+        Self { refresh }
+    }
+}
+
+#[async_trait]
+impl DailyRunner for ScheduledDaily {
+    async fn run_daily(&self, market: &str, session: NaiveDate) -> MarketRun {
+        match self.refresh.refresh_session(market, session).await {
+            Ok(outcome) => {
+                let ok = outcome.status == RefreshStatus::Refreshed;
+                let detail = outcome
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| match outcome.rows_written {
+                        Some(rows) => format!("{rows} rows written for {session}"),
+                        None => format!("{session} pulled"),
+                    });
+                MarketRun {
+                    ok,
+                    status: outcome.status.as_str().to_string(),
+                    detail,
+                    payload: serde_json::to_value(&outcome)
+                        .unwrap_or_else(|_| json!({"status": outcome.status.as_str()})),
+                }
+            }
+            Err(failure) => {
+                let detail = failure.to_string();
+                MarketRun {
+                    ok: false,
+                    status: "error".to_string(),
+                    detail: detail.clone(),
+                    payload: json!({
+                        "ok": false,
+                        "status": "error",
+                        "market": market,
+                        "session": session.to_string(),
+                        "detail": detail,
+                    }),
+                }
+            }
+        }
     }
 }
 

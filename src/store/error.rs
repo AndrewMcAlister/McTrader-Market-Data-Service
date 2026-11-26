@@ -2,9 +2,12 @@
 //!
 //! Two kinds matter to a caller:
 //!
-//! * [`StoreError::Busy`] — SQL Server error 1222 (lock request timeout). The API turns this
-//!   into `503 database-busy` with `retryable: true`, because the daily load holds the write
+//! * [`StoreError::Busy`] — SQL Server error 1222 (lock request timeout) or 1205 (the
+//!   transaction was chosen as a deadlock victim). The API turns this into
+//!   `503 database-busy` with `retryable: true`, because the daily load holds the write
 //!   lock only briefly and the right answer is "ask again", not "the service is broken".
+//!   Both codes roll the statement back whole, so the store also retries them itself before a
+//!   caller ever sees the 503.
 //! * everything else — a database failure or a row that violates what the schema promises.
 //!
 //! The lock-timeout mapping is the same rule the source service applied to pyodbc's error
@@ -23,6 +26,12 @@ pub const STORE_BUSY_DETAIL: &str = "the database is locked by a writer; retry s
 
 /// SQL Server's error code for a lock request timeout.
 pub const LOCK_TIMEOUT_CODE: u32 = 1222;
+
+/// SQL Server's error code for a transaction chosen as a deadlock victim.
+///
+/// The victim's transaction was rolled back whole, so the statement never landed: retrying it
+/// is safe and is what the server expects the client to do.
+pub const DEADLOCK_CODE: u32 = 1205;
 
 /// SQL Server's duplicate-key codes: unique index (2601) and unique constraint (2627).
 pub const DUPLICATE_KEY_CODES: [u32; 2] = [2601, 2627];
@@ -87,6 +96,15 @@ pub(crate) fn is_lock_timeout(code: u32, message: &str) -> bool {
     code == LOCK_TIMEOUT_CODE || looks_like_lock_timeout(message)
 }
 
+/// Is this server error a lock race a retry can settle?
+///
+/// Two codes qualify: a lock request that waited out its timeout (1222) and a transaction the
+/// server picked as a deadlock victim (1205). Both leave nothing committed, so the statement
+/// can be sent again without changing what the caller sees.
+pub(crate) fn is_transient_conflict(code: u32, message: &str) -> bool {
+    code == DEADLOCK_CODE || is_lock_timeout(code, message)
+}
+
 /// The message half of the lock-timeout rule, for drivers that report text but not a code.
 pub(crate) fn looks_like_lock_timeout(message: &str) -> bool {
     message.contains("Lock request time out")
@@ -105,7 +123,7 @@ pub(crate) fn is_duplicate_key_error(error: &tiberius::error::Error) -> bool {
 /// Turn a driver error into the two shapes the service distinguishes.
 pub(crate) fn classify_tiberius(error: &tiberius::error::Error) -> StoreError {
     if let tiberius::error::Error::Server(token) = error {
-        if is_lock_timeout(token.code(), token.message()) {
+        if is_transient_conflict(token.code(), token.message()) {
             return StoreError::Busy(StoreBusy::new(STORE_BUSY_DETAIL));
         }
         return StoreError::Database(token.to_string());
@@ -124,6 +142,15 @@ mod tests {
     fn error_1222_is_the_retryable_condition() {
         assert!(is_lock_timeout(1222, "anything"));
         assert!(!is_lock_timeout(1205, "deadlock victim"));
+    }
+
+    #[test]
+    fn a_deadlock_victim_is_a_transient_conflict_too() {
+        // 1205 rolls the victim's transaction back whole, so the same retry rule applies --
+        // even though it is not, and must not be reported as, a lock *timeout*.
+        assert!(is_transient_conflict(1205, "chosen as deadlock victim"));
+        assert!(is_transient_conflict(1222, "anything"));
+        assert!(!is_transient_conflict(2627, "duplicate key"));
     }
 
     #[test]

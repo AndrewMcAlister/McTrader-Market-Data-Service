@@ -56,7 +56,25 @@ pub struct Attempt {
     pub symbol: String,
     pub asset_class: String,
     pub provider: String,
+    /// The machine-readable outcome (`ok`, `declined`, `transport`, `http-error`, ...).
+    ///
+    /// [`RouterStats::outcomes`] buckets on this rather than on the first word of `outcome`:
+    /// a success, a refusal and a failure are three different answers, and collapsing them
+    /// into one count is how a single silent miss hid inside "48 bars calls".
+    pub reason: String,
     pub outcome: String,
+}
+
+/// What a bars request produced, and why any provider that was asked did not answer.
+///
+/// Errors are returned rather than only counted: the caller has to tell "every provider
+/// declined, this instrument has no history" from "every provider broke", and an empty list
+/// on its own cannot say which.
+#[derive(Debug, Clone, Default)]
+pub struct BarsAttempt {
+    pub rows: Vec<ProviderBar>,
+    pub provider: Option<&'static str>,
+    pub failures: Vec<ProviderFailure>,
 }
 
 /// The router's view of what has happened.
@@ -129,10 +147,13 @@ impl ProviderRouter {
                         symbol,
                         asset_class,
                         key,
+                        &error.reason,
                         format!("{}: {}", error.reason, error.detail),
                     );
                 }
-                Ok(None) => self.record(symbol, asset_class, key, "declined".to_string()),
+                Ok(None) => {
+                    self.record(symbol, asset_class, key, "declined", "declined".to_string())
+                }
                 Ok(Some(quote)) => {
                     if index > 0 {
                         self.fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -145,7 +166,7 @@ impl ProviderRouter {
                                 .join(", ")
                         );
                     }
-                    self.record(symbol, asset_class, key, "ok".to_string());
+                    self.record(symbol, asset_class, key, "ok", "ok".to_string());
                     return Some(quote);
                 }
             }
@@ -158,14 +179,19 @@ impl ProviderRouter {
     /// Unlike a quote, an *empty* list is treated as a refusal worth falling through: a provider
     /// that answers with no bars has not answered the question, and a share with a Yahoo
     /// history but no EODHD one is exactly the case this exists for.
+    ///
+    /// The failures collected along the way are returned rather than dropped: the caller
+    /// decides whether "nobody could answer" is a short series or a 502, and that decision
+    /// cannot be made from an empty vector.
     pub async fn bars(
         &self,
         symbol: &str,
         asset_class: AssetClass,
         sessions: usize,
         exchange: Option<&str>,
-    ) -> (Vec<ProviderBar>, Option<&'static str>) {
+    ) -> BarsAttempt {
         let candidates = self.candidates(asset_class);
+        let mut failures = Vec::new();
         for (index, (key, provider)) in candidates.iter().enumerate() {
             match provider.bars(symbol, asset_class, sessions, exchange).await {
                 Err(error) => {
@@ -173,11 +199,19 @@ impl ProviderRouter {
                         symbol,
                         asset_class,
                         key,
+                        &error.reason,
                         format!("bars {}: {}", error.reason, error.detail),
                     );
+                    failures.push(error);
                 }
                 Ok(bars) if bars.is_empty() => {
-                    self.record(symbol, asset_class, key, "bars declined".to_string());
+                    self.record(
+                        symbol,
+                        asset_class,
+                        key,
+                        "declined",
+                        "bars declined".to_string(),
+                    );
                 }
                 Ok(bars) => {
                     if index > 0 {
@@ -188,13 +222,22 @@ impl ProviderRouter {
                         symbol,
                         asset_class,
                         key,
+                        "ok",
                         format!("bars ok ({})", bars.len()),
                     );
-                    return (bars, Some(key));
+                    return BarsAttempt {
+                        rows: bars,
+                        provider: Some(*key),
+                        failures,
+                    };
                 }
             }
         }
-        (Vec::new(), None)
+        BarsAttempt {
+            rows: Vec::new(),
+            provider: None,
+            failures,
+        }
     }
 
     /// Every US listing's latest price from the one provider that has such a feed.
@@ -212,7 +255,14 @@ impl ProviderRouter {
         }
     }
 
-    fn record(&self, symbol: &str, asset_class: AssetClass, provider: &str, outcome: String) {
+    fn record(
+        &self,
+        symbol: &str,
+        asset_class: AssetClass,
+        provider: &str,
+        reason: &str,
+        outcome: String,
+    ) {
         let mut attempts = self
             .attempts
             .lock()
@@ -221,6 +271,7 @@ impl ProviderRouter {
             symbol: symbol.to_string(),
             asset_class: asset_class.as_str().to_string(),
             provider: provider.to_string(),
+            reason: reason.to_string(),
             outcome,
         });
         // Keep the log bounded: this is diagnostics, not an audit trail.
@@ -236,12 +287,7 @@ impl ProviderRouter {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut outcomes = BTreeMap::new();
         for attempt in attempts.iter() {
-            let first_word = attempt
-                .outcome
-                .split(' ')
-                .next()
-                .unwrap_or(&attempt.outcome);
-            let key = format!("{}:{first_word}", attempt.provider);
+            let key = format!("{}:{}", attempt.provider, attempt.reason);
             *outcomes.entry(key).or_insert(0) += 1;
         }
         RouterStats {
@@ -266,6 +312,7 @@ mod tests {
         quote_result: Option<ProviderQuote>,
         quote_error: Option<ProviderFailure>,
         bars_result: Vec<ProviderBar>,
+        bars_error: Option<ProviderFailure>,
         quote_calls: AtomicUsize,
         bars_calls: AtomicUsize,
     }
@@ -317,6 +364,17 @@ mod tests {
             })
         }
 
+        /// A provider whose bars call fails, as opposed to one that answers with nothing.
+        fn raising_bars(name: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                name,
+                supports_crypto: true,
+                supports_other: true,
+                bars_error: Some(ProviderFailure::new("boom", "upstream refused", None)),
+                ..Self::default()
+            })
+        }
+
         fn quote_calls(&self) -> usize {
             self.quote_calls.load(Ordering::Relaxed)
         }
@@ -361,6 +419,9 @@ mod tests {
             _exchange: Option<&str>,
         ) -> Result<Vec<ProviderBar>, ProviderFailure> {
             self.bars_calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(error) = &self.bars_error {
+                return Err(error.clone());
+            }
             Ok(self.bars_result.clone())
         }
     }
@@ -513,12 +574,33 @@ mod tests {
         let useful = FakeProvider::with_bars("yahoo", vec![bar()]);
         let router = ProviderRouter::new(vec![empty.clone(), useful.clone()]);
 
-        let (bars, provider) = router.bars("AAPL", AssetClass::Shares, 15, None).await;
+        let attempt = router.bars("AAPL", AssetClass::Shares, 15, None).await;
 
-        assert_eq!(provider, Some("yahoo"));
-        assert_eq!(bars.len(), 1);
+        assert_eq!(attempt.provider, Some("yahoo"));
+        assert_eq!(attempt.rows.len(), 1);
+        assert!(attempt.failures.is_empty());
         assert_eq!(empty.bars_calls(), 1);
         assert_eq!(useful.bars_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failing_bar_provider_is_reported_and_bucketed_by_reason() {
+        let broken = FakeProvider::raising_bars("eodhd");
+        let declining = FakeProvider::declining("yahoo");
+        let router = ProviderRouter::new(vec![broken.clone(), declining.clone()]);
+
+        let attempt = router.bars("AAPL", AssetClass::Shares, 15, None).await;
+
+        assert!(attempt.rows.is_empty());
+        assert_eq!(attempt.provider, None);
+        assert_eq!(attempt.failures.len(), 1);
+        assert_eq!(attempt.failures[0].reason, "boom");
+        assert_eq!(attempt.failures[0].detail, "upstream refused");
+        assert_eq!(broken.bars_calls(), 1);
+        assert_eq!(declining.bars_calls(), 1);
+        let outcomes = router.stats().outcomes;
+        assert_eq!(outcomes.get("eodhd:boom"), Some(&1));
+        assert_eq!(outcomes.get("yahoo:declined"), Some(&1));
     }
 
     #[tokio::test]

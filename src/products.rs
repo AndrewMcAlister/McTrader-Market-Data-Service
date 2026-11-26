@@ -80,6 +80,15 @@ pub const BULK_SNAPSHOT_TTL_SECONDS: f64 = 120.0;
 /// publication an hour after it happens.
 pub const BARS_REFRESH_TTL_SECONDS: f64 = 3600.0;
 
+/// How long a *failed* bars refresh is left alone before it is tried again.
+///
+/// The full TTL above exists to spare a successful vendor call, not to punish a failed one: a
+/// vendor hiccup, a rate limit, or a lock timeout says nothing about the next minute, and
+/// holding the symbol back for an hour turns one transient failure into an hour of stale bars
+/// that the response cannot distinguish from a good one. Short enough to heal on the next
+/// screen, long enough that a sick vendor is not asked on every request.
+pub const BARS_RETRY_BACKOFF_SECONDS: i64 = 60;
+
 /// How long a profile is trusted before its vendor call is paid for again.
 ///
 /// One hour is the cadence a company's description actually changes on; market capitalisation
@@ -769,6 +778,12 @@ pub struct Products {
     bulk: tokio::sync::Mutex<BulkState>,
     /// `(market, symbol) -> (the session a refresh was asked for, when it was asked)`.
     bars_refreshed: Mutex<HashMap<(String, String), (NaiveDate, NaiveDateTime)>>,
+    /// `(market, symbol) -> the earliest time a failed refresh may be retried`.
+    ///
+    /// Separate from [`Self::bars_refreshed`] on purpose: one memo records a promise kept,
+    /// this one records a promise broken, and collapsing them is how a single failure used to
+    /// suppress every retry for [`BARS_REFRESH_TTL_SECONDS`].
+    bars_retry_after: Mutex<HashMap<(String, String), NaiveDateTime>>,
     /// `(market, symbol) -> how many sessions the last deep vendor pull returned`.
     bars_deep: Mutex<HashMap<(String, String), usize>>,
     /// `(root, market) -> the profile and when it was fetched`. No table: §5.4 of the plan
@@ -841,6 +856,7 @@ impl Products {
             clock,
             bulk: tokio::sync::Mutex::new(BulkState::default()),
             bars_refreshed: Mutex::new(HashMap::new()),
+            bars_retry_after: Mutex::new(HashMap::new()),
             bars_deep: Mutex::new(HashMap::new()),
             profiles: Mutex::new(HashMap::new()),
             profile_cap_warned: AtomicBool::new(false),
@@ -1202,6 +1218,7 @@ impl Products {
         let mut bars: BTreeMap<String, BarsEntry> = BTreeMap::new();
         let mut fetched: Vec<String> = Vec::new();
         let mut short: Vec<String> = Vec::new();
+        let mut vendor_failures: Vec<String> = Vec::new();
 
         for symbol in &wanted {
             let rows: Vec<StoredBar> = banked
@@ -1225,6 +1242,7 @@ impl Products {
             }
 
             let keep = (market.clone(), symbol.clone());
+            let now = now_naive(self.clock.as_ref());
             let memo = self
                 .bars_refreshed
                 .lock()
@@ -1232,12 +1250,24 @@ impl Products {
                 .get(&keep)
                 .copied();
             let recently_asked = memo.is_some_and(|(asked_for, asked_at)| {
-                asked_for == latest
-                    && seconds_between(now_naive(self.clock.as_ref()), asked_at)
-                        < BARS_REFRESH_TTL_SECONDS
+                asked_for == latest && seconds_between(now, asked_at) < BARS_REFRESH_TTL_SECONDS
             });
-            if !allow_fetch || recently_asked {
-                if (rows.len() as i64) < sessions {
+            // A failed refresh waits a minute, not the full TTL: one vendor hiccup must not
+            // hold the symbol back for an hour, and it must not be asked again on every
+            // request either.
+            let cooling_down = self
+                .bars_retry_after
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&keep)
+                .is_some_and(|retry_at| now < *retry_at);
+            if !allow_fetch || recently_asked || cooling_down {
+                // Completeness is "reaches the latest completed session and states a raw
+                // close on every served row", the same rule the cache-hit path uses. The
+                // row count cannot stand in for it: the read is capped at `sessions`, so a
+                // series ending last week still has `sessions` rows and was reported as
+                // complete -- a chart asking for today silently drawing last week.
+                if complete_window(&rows, sessions, latest).is_none() {
                     short.push(symbol.clone());
                 }
                 if !rows.is_empty() {
@@ -1278,17 +1308,27 @@ impl Products {
                     need = target;
                 }
             }
-            self.bars_refreshed
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(keep.clone(), (latest, now_naive(self.clock.as_ref())));
-
             let need_sessions = usize::try_from(need).unwrap_or(usize::MAX);
-            let (provider_rows, provider_name) = self
+            let attempt = self
                 .router
                 .bars(symbol, kind, need_sessions, Some(&market))
                 .await;
-            if provider_rows.is_empty() {
+            if attempt.rows.is_empty() {
+                // "No bars" from a provider that answered and "no bars" from a provider that
+                // broke are different answers. The first is a short series; the second is
+                // retried shortly and, when nothing at all could be served, reported as a
+                // vendor failure rather than as an empty 200.
+                if !attempt.failures.is_empty() {
+                    self.defer_bars_refresh(&keep);
+                    let reasons = attempt
+                        .failures
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    tracing::warn!("bars {market}/{symbol}: no provider answered ({reasons})");
+                    vendor_failures.push(format!("{symbol}: {reasons}"));
+                }
                 short.push(symbol.clone());
                 if !rows.is_empty() {
                     bars.insert(
@@ -1299,14 +1339,24 @@ impl Products {
                 continue;
             }
 
-            let fresh_rows = self
-                .write_provider_bars(symbol, &provider_rows, provider_name, &market)
-                .await?;
+            let provider_name = attempt.provider;
+            let fresh_rows = match self
+                .write_provider_bars(symbol, &attempt.rows, provider_name, &market)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(error) => {
+                    // The refresh memo records a promise kept, so a failed write must not
+                    // leave one behind.
+                    self.defer_bars_refresh(&keep);
+                    return Err(error);
+                }
+            };
             if need >= target {
                 self.bars_deep
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(keep, provider_rows.len());
+                    .insert(keep.clone(), attempt.rows.len());
             }
             fetched.push(symbol.clone());
             self.counters
@@ -1317,8 +1367,19 @@ impl Products {
                 .filter(|row| row.session <= latest)
                 .collect();
             if fresh_rows.is_empty() {
+                // The call landed but produced nothing this side of the latest completed
+                // session; that is not a refresh, and it must not be remembered as one.
+                self.defer_bars_refresh(&keep);
                 short.push(symbol.clone());
             } else {
+                self.bars_refreshed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(keep.clone(), (latest, now));
+                self.bars_retry_after
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&keep);
                 let start = fresh_rows.len().saturating_sub(take);
                 bars.insert(
                     symbol.clone(),
@@ -1333,6 +1394,23 @@ impl Products {
             }
         }
 
+        // A total failure is a 502, not an empty 200: `INTERFACE.md` names "502 vendor" for
+        // this route, and an empty map plus a short_history list is indistinguishable from
+        // "these symbols have no history" to every caller. A partial answer keeps its rows
+        // and reports the failures it survived.
+        if bars.is_empty() && !vendor_failures.is_empty() {
+            return Err(MarketDataError::new(
+                "vendor",
+                format!(
+                    "no provider could serve {} at {market}: {}",
+                    wanted.join(", "),
+                    vendor_failures.join("; ")
+                ),
+                502,
+            )
+            .into());
+        }
+
         Ok(BarsResponse {
             complete: short.is_empty(),
             bars,
@@ -1340,6 +1418,16 @@ impl Products {
             requested_sessions: sessions,
             short_history: short,
         })
+    }
+
+    /// Remember a failed refresh so the next request waits [`BARS_RETRY_BACKOFF_SECONDS`].
+    fn defer_bars_refresh(&self, key: &(String, String)) {
+        let retry_at =
+            now_naive(self.clock.as_ref()) + Duration::seconds(BARS_RETRY_BACKOFF_SECONDS);
+        self.bars_retry_after
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key.clone(), retry_at);
     }
 
     /// Upsert provider bars into `DailySnapshot` and return them in payload shape.

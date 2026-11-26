@@ -116,25 +116,88 @@ pub(crate) fn bind(params: &[SqlParam]) -> Vec<&dyn ToSql> {
     params.iter().map(SqlParam::as_dyn).collect()
 }
 
+/// How many times a statement that lost a lock race is sent again before the caller sees it.
+///
+/// A 1222 lock wait or a 1205 deadlock victim left nothing committed, so the retry is safe.
+/// Two extra tries is enough to ride out the daily load's brief write lock without turning a
+/// genuinely busy database into a long hold on the connection.
+const BUSY_RETRIES: usize = 2;
+
+/// The wait before the first retry, in milliseconds. Doubled for each subsequent one.
+const BUSY_RETRY_BASE_MILLIS: u64 = 50;
+
+/// The delay before retry `attempt` (1-based), with up to 50 ms of clock jitter.
+///
+/// The jitter matters: a hundred readers that all waited the same 50 ms would retry in
+/// lockstep and recreate the contention the retry exists to escape.
+fn retry_delay_millis(attempt: usize, clock_nanos: u32) -> u64 {
+    let base = BUSY_RETRY_BASE_MILLIS << attempt.saturating_sub(1).min(4);
+    base + u64::from(clock_nanos) % 50
+}
+
+async fn busy_backoff(attempt: usize) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    tokio::time::sleep(std::time::Duration::from_millis(retry_delay_millis(
+        attempt, nanos,
+    )))
+    .await;
+}
+
 /// Run a `SELECT` and materialise every row of its first result set.
+///
+/// A statement that lost a lock race is retried here rather than surfaced as 503: the lock
+/// the daily load holds is brief, and a caller asking for a bar does not care who else was
+/// writing. Only [`StoreError::is_busy`] answers are retried; a real database error is
+/// returned at once.
 pub async fn query_rows(
     client: &mut SqlConnection,
     sql: &str,
     params: &[SqlParam],
 ) -> Result<Vec<Row>, StoreError> {
     let bound = bind(params);
-    let stream = client.query(sql, &bound).await?;
-    Ok(stream.into_first_result().await?)
+    let mut attempt = 0usize;
+    loop {
+        let failure = match client.query(sql, &bound).await {
+            Ok(stream) => match stream.into_first_result().await {
+                Ok(rows) => return Ok(rows),
+                Err(error) => StoreError::from(error),
+            },
+            Err(error) => StoreError::from(error),
+        };
+        if attempt >= BUSY_RETRIES || !failure.is_busy() {
+            return Err(failure);
+        }
+        attempt += 1;
+        busy_backoff(attempt).await;
+    }
 }
 
 /// Run a statement that returns no rows and report how many rows it touched.
+///
+/// Retried on the same rule as [`query_rows`]: a 1222 or 1205 left the statement uncommitted,
+/// so sending it again cannot duplicate the write.
 pub async fn execute(
     client: &mut SqlConnection,
     sql: &str,
     params: &[SqlParam],
 ) -> Result<u64, StoreError> {
     let bound = bind(params);
-    Ok(client.execute(sql, &bound).await?.total())
+    let mut attempt = 0usize;
+    loop {
+        match client.execute(sql, &bound).await {
+            Ok(result) => return Ok(result.total()),
+            Err(error) => {
+                let failure = StoreError::from(error);
+                if attempt >= BUSY_RETRIES || !failure.is_busy() {
+                    return Err(failure);
+                }
+                attempt += 1;
+                busy_backoff(attempt).await;
+            }
+        }
+    }
 }
 
 /// A decimal column as a float, or `None` when the column is `NULL`.
@@ -284,5 +347,16 @@ mod tests {
             SqlParam::optional_timestamp(None).as_dyn().to_sql(),
             ColumnData::DateTime2(None)
         ));
+    }
+
+    #[test]
+    fn a_busy_retry_backs_off_and_the_jitter_stays_inside_its_bucket() {
+        // Attempt 1 waits 50..100 ms, attempt 2 100..150 ms: the base doubles, the jitter
+        // never does, so the second wait is always longer than the first.
+        assert_eq!(retry_delay_millis(1, 0), 50);
+        assert_eq!(retry_delay_millis(1, 49), 99);
+        assert_eq!(retry_delay_millis(2, 0), 100);
+        assert_eq!(retry_delay_millis(2, 49), 149);
+        assert_eq!(retry_delay_millis(3, 0), 200);
     }
 }

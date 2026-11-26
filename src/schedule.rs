@@ -29,6 +29,20 @@
 //! closed by hand. And it never fires while the exchange is closed: [`RefreshScheduler::tick`]
 //! refuses, and the collection itself re-checks `in_session` before it writes anything,
 //! because a guard on the schedule alone can be defeated by a manual run.
+//!
+//! # The post-close pull
+//!
+//! The quote run asks the vendor for "last day" at open + 45, which banks the *previous*
+//! session and never the one that just traded. So a second, independent pass runs after each
+//! close: once the exchange's own clock has passed close + the three-hour settlement margin
+//! and the retry allowance, the session is pulled by name (`?date=`) and written. It fires
+//! while the exchange is *closed*, which is why it is not part of the quote loop.
+//!
+//! A session is attempted once and retried once, on the same rule as the quote run. A process
+//! that starts more than [`DAILY_CATCH_UP_HOURS`] after the settlement does not pull: it cannot
+//! know whether the previous process — or the daily job — already banked that session, and
+//! guessing wrong spends 100 units on rows that are already there. Inside the window it pulls,
+//! because that restart is exactly the case where tonight's bar would otherwise wait a day.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,12 +50,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
+use chrono_tz::Tz;
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
-use crate::clock::{iso_utc, MarketClock, ResolvedSession};
+use crate::clock::{iso_utc, local_at, MarketClock, ResolvedSession};
+use crate::domain::sessions::{exchange_closes, latest_completed_session, SETTLEMENT_HOURS};
 use crate::store::models::ExchangeRow;
+
+/// How long after a session settles a starting process will still pull it.
+///
+/// Inside this window a restart is assumed to be recovering tonight's bar; outside it the
+/// session is assumed banked, because a blind re-pull costs 100 vendor units.
+pub const DAILY_CATCH_UP_HOURS: i64 = 6;
 
 /// One exchange whose bulk data is collected on a schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +197,21 @@ impl SessionSchedule {
         }
         Ok(candidate)
     }
+
+    /// When the post-close pull for `session` may start.
+    ///
+    /// The close is read from the same table [`latest_completed_session`] uses, so the pull
+    /// waits exactly as long as a bar read does: close + [`SETTLEMENT_HOURS`], plus the retry
+    /// margin so the vendor has published the settled print. `None` means the market has no
+    /// stated close, and the caller then has no schedule to keep.
+    pub fn daily_fire_time(&self, market: &str, session: NaiveDate) -> Option<DateTime<Utc>> {
+        let key = market.trim().to_uppercase();
+        let (_, zone_name, (hour, minute)) =
+            exchange_closes().find(|(code, _, _)| code.eq_ignore_ascii_case(&key))?;
+        let zone: Tz = zone_name.parse().ok()?;
+        let close = local_at(session, NaiveTime::from_hms_opt(hour, minute, 0)?, zone);
+        Some((close + Duration::hours(SETTLEMENT_HOURS) + self.retry).with_timezone(&Utc))
+    }
 }
 
 /// What one run of a market produced.
@@ -210,6 +247,16 @@ pub trait MarketRunner: Send + Sync {
     async fn run_market(&self, market: &str) -> MarketRun;
 }
 
+/// The post-close pull: one session, asked for by name.
+///
+/// Separate from [`MarketRunner`] because it runs when the exchange is shut and must be told
+/// which session to pull — "last day" at that moment means the one that just closed, which is
+/// the same session, but naming it is what makes a retry idempotent.
+#[async_trait]
+pub trait DailyRunner: Send + Sync {
+    async fn run_daily(&self, market: &str, session: NaiveDate) -> MarketRun;
+}
+
 /// One recorded attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attempt {
@@ -237,9 +284,30 @@ impl MarketState {
     }
 }
 
+/// One market's post-close pull state for the session it belongs to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DailyState {
+    /// The session this state belongs to, as the exchange's clock dates it.
+    pub session: Option<NaiveDate>,
+    pub attempts: Vec<Attempt>,
+    /// The session settled before this process started, so it was not pulled.
+    pub skipped: bool,
+}
+
+impl DailyState {
+    pub fn done(&self) -> bool {
+        self.skipped || self.attempts.iter().any(|attempt| attempt.ok)
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.attempts.len() >= 2 && !self.attempts.iter().any(|attempt| attempt.ok)
+    }
+}
+
 #[derive(Debug, Default)]
 struct SchedulerState {
     states: std::collections::BTreeMap<String, MarketState>,
+    daily: std::collections::BTreeMap<String, DailyState>,
     last_tick: Option<DateTime<Utc>>,
     last_error: Option<String>,
 }
@@ -248,6 +316,7 @@ struct SchedulerState {
 pub struct RefreshScheduler {
     schedule: Arc<SessionSchedule>,
     runner: Arc<dyn MarketRunner>,
+    daily: Option<Arc<dyn DailyRunner>>,
     markets: Vec<MarketWindow>,
     offset: Duration,
     retry: Duration,
@@ -273,6 +342,7 @@ impl RefreshScheduler {
         Self {
             schedule,
             runner,
+            daily: None,
             markets,
             offset,
             retry,
@@ -285,6 +355,12 @@ impl RefreshScheduler {
             stop: Arc::new(tokio::sync::Notify::new()),
             handle: Mutex::new(None),
         }
+    }
+
+    /// Attach the post-close pull. Without one the scheduler collects quotes only.
+    pub fn with_daily(mut self, daily: Arc<dyn DailyRunner>) -> Self {
+        self.daily = Some(daily);
+        self
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, SchedulerState> {
@@ -369,7 +445,79 @@ impl RefreshScheduler {
                 "at": iso_utc(now),
             }));
         }
+        self.tick_daily(now, &mut actions).await;
         actions
+    }
+
+    /// One pass of the post-close pull, for every market whose session has settled.
+    ///
+    /// It runs after the quote loop rather than inside it because the quote loop skips a
+    /// closed exchange and this pass exists precisely for the hours after the close. The
+    /// state is per session: a session is pulled once, retried once, then left to a person.
+    async fn tick_daily(&self, now: DateTime<Utc>, actions: &mut Vec<Value>) {
+        let Some(daily) = self.daily.clone() else {
+            return;
+        };
+        for window in self.markets.clone() {
+            let expected = latest_completed_session(Some(window.market), now);
+            let Some(fire) = self.schedule.daily_fire_time(window.market, expected) else {
+                continue;
+            };
+            let attempt_number = {
+                let mut state = self.lock_state();
+                let market = state.daily.entry(window.market.to_string()).or_default();
+                if market.session != Some(expected) {
+                    market.session = Some(expected);
+                    market.attempts.clear();
+                    // A process that starts long after the settlement cannot know whether the
+                    // previous one, or the daily job, already banked this session. Inside the
+                    // catch-up window the pull is still worth making; outside it, assuming
+                    // the work was done is cheaper than a blind 100-unit re-pull.
+                    market.skipped = now >= fire + Duration::hours(DAILY_CATCH_UP_HOURS);
+                }
+                if market.done() || market.exhausted() {
+                    continue;
+                }
+                let due = match market.attempts.last() {
+                    None => now >= fire,
+                    Some(last) => now >= last.at + self.retry,
+                };
+                if !due {
+                    continue;
+                }
+                market.attempts.len() + 1
+            };
+
+            let result = daily.run_daily(window.market, expected).await;
+            let attempt = Attempt {
+                at: now,
+                ok: result.ok,
+                status: result.status.clone(),
+                detail: result.detail.clone(),
+            };
+            let mut state = self.lock_state();
+            let market = state.daily.entry(window.market.to_string()).or_default();
+            market.attempts.push(attempt);
+            if !result.ok && market.attempts.len() >= 2 {
+                state.last_error = Some(format!(
+                    "{} daily pull failed twice; manual intervention required for session \
+                     {expected}",
+                    window.market
+                ));
+            }
+            drop(state);
+
+            actions.push(json!({
+                "job": "daily",
+                "market": window.market,
+                "session": expected.to_string(),
+                "attempt": attempt_number,
+                "ok": result.ok,
+                "status": result.status,
+                "detail": result.detail,
+                "at": iso_utc(now),
+            }));
+        }
     }
 
     fn due(
@@ -447,9 +595,13 @@ impl RefreshScheduler {
         let mut rows = Vec::with_capacity(self.markets.len());
         for window in &self.markets {
             let session = self.schedule.session(*window, now)?;
-            let state = self.lock_state();
-            let market = state.states.get(window.market).cloned().unwrap_or_default();
-            drop(state);
+            let (market, daily) = {
+                let state = self.lock_state();
+                (
+                    state.states.get(window.market).cloned().unwrap_or_default(),
+                    state.daily.get(window.market).cloned().unwrap_or_default(),
+                )
+            };
             let attempts: Vec<Value> = market
                 .attempts
                 .iter()
@@ -469,6 +621,32 @@ impl RefreshScheduler {
             } else {
                 "waiting"
             };
+            let daily_attempts: Vec<Value> = daily
+                .attempts
+                .iter()
+                .map(|attempt| {
+                    json!({
+                        "at": iso_utc(attempt.at),
+                        "ok": attempt.ok,
+                        "status": attempt.status,
+                        "detail": attempt.detail,
+                    })
+                })
+                .collect();
+            let daily_label = if self.daily.is_none() {
+                // No post-close pull is attached, so there is nothing to wait for.
+                "idle"
+            } else if daily.skipped {
+                // Assumed banked rather than pulled: the state says so instead of
+                // claiming the session was collected.
+                "skipped"
+            } else if daily.done() {
+                "done"
+            } else if daily.exhausted() {
+                "manual-intervention"
+            } else {
+                "waiting"
+            };
             rows.push(json!({
                 "market": window.market,
                 "label": window.label,
@@ -481,6 +659,11 @@ impl RefreshScheduler {
                 "session": market.session,
                 "attempts": attempts,
                 "state": label,
+                "daily": {
+                    "session": daily.session.map(|session| session.to_string()),
+                    "state": daily_label,
+                    "attempts": daily_attempts,
+                },
             }));
         }
         let state = self.lock_state();
@@ -681,5 +864,165 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    // -- the post-close pull -------------------------------------------------
+
+    struct DailyRecorder {
+        calls: StdMutex<Vec<(String, NaiveDate)>>,
+        result: MarketRun,
+    }
+
+    impl DailyRecorder {
+        fn new(result: MarketRun) -> Arc<Self> {
+            Arc::new(Self {
+                calls: StdMutex::new(Vec::new()),
+                result,
+            })
+        }
+
+        fn calls(&self) -> Vec<(String, NaiveDate)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl DailyRunner for DailyRecorder {
+        async fn run_daily(&self, market: &str, session: NaiveDate) -> MarketRun {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((market.to_string(), session));
+            self.result.clone()
+        }
+    }
+
+    fn us_sessions(calls: &[(String, NaiveDate)]) -> Vec<NaiveDate> {
+        calls
+            .iter()
+            .filter(|(market, _)| market == "US")
+            .map(|(_, session)| *session)
+            .collect()
+    }
+
+    fn date(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    }
+
+    #[test]
+    fn the_daily_fire_time_is_the_close_plus_settlement_and_the_retry_margin() {
+        let schedule = schedule();
+        // NYSE closes 16:00 EST = 21:00Z; settled at 00:00Z; fire 00:15Z the next day.
+        assert_eq!(
+            schedule.daily_fire_time("US", date(2026, 11, 5)).unwrap(),
+            utc(2026, 11, 6, 0, 15)
+        );
+        // ASX closes 16:00 AEDT = 05:00Z; settled 08:00Z; fire 08:15Z the same day.
+        assert_eq!(
+            schedule.daily_fire_time("AU", date(2026, 11, 5)).unwrap(),
+            utc(2026, 11, 5, 8, 15)
+        );
+        assert!(schedule.daily_fire_time("XX", date(2026, 11, 5)).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_daily_pull_fires_once_the_close_has_settled() {
+        let daily = DailyRecorder::new(MarketRun::new(true, "refreshed", ""));
+        let scheduler = RefreshScheduler::new(schedule(), ok_runner(), MARKETS.to_vec())
+            .with_daily(daily.clone());
+
+        // One tick before the fire instant: the session is settled but not yet due.
+        scheduler.tick(Some(utc(2026, 11, 6, 0, 10))).await;
+        assert!(daily.calls().is_empty());
+
+        let actions = scheduler.tick(Some(utc(2026, 11, 6, 0, 15))).await;
+        let pulls: Vec<&Value> = actions
+            .iter()
+            .filter(|action| action["job"] == "daily")
+            .collect();
+        assert_eq!(pulls.len(), 1);
+        assert_eq!(pulls[0]["session"], "2026-11-05");
+        assert_eq!(us_sessions(&daily.calls()), vec![date(2026, 11, 5)]);
+
+        // The session is done; later ticks do not pull it again.
+        scheduler.tick(Some(utc(2026, 11, 6, 0, 20))).await;
+        assert_eq!(us_sessions(&daily.calls()), vec![date(2026, 11, 5)]);
+        assert_eq!(
+            scheduler.status().unwrap()["markets"][0]["daily"]["state"],
+            "done"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_daily_pull_is_retried_once_fifteen_minutes_later() {
+        let daily = DailyRecorder::new(MarketRun::new(false, "error", "vendor 500"));
+        let scheduler = RefreshScheduler::new(schedule(), ok_runner(), MARKETS.to_vec())
+            .with_daily(daily.clone());
+
+        scheduler.tick(Some(utc(2026, 11, 6, 0, 15))).await;
+        assert_eq!(us_sessions(&daily.calls()).len(), 1);
+        scheduler.tick(Some(utc(2026, 11, 6, 0, 20))).await;
+        assert_eq!(us_sessions(&daily.calls()).len(), 1);
+        scheduler.tick(Some(utc(2026, 11, 6, 0, 30))).await;
+        assert_eq!(us_sessions(&daily.calls()).len(), 2);
+
+        // Two failures and no third try: the session is a person's problem now.
+        scheduler.tick(Some(utc(2026, 11, 6, 0, 45))).await;
+        assert_eq!(us_sessions(&daily.calls()).len(), 2);
+        let status = scheduler.status().unwrap();
+        assert_eq!(
+            status["markets"][0]["daily"]["state"],
+            "manual-intervention"
+        );
+        assert_eq!(
+            status["markets"][0]["daily"]["attempts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_long_after_the_settlement_does_not_re_pull_the_session() {
+        // Restarting at 18:00Z is 17h45m after the US fire instant, so the session is assumed
+        // banked -- by the run before the restart, or by the open + 45 pull -- and no unit
+        // is spent.
+        let daily = DailyRecorder::new(MarketRun::new(true, "refreshed", ""));
+        let scheduler = RefreshScheduler::new(schedule(), ok_runner(), MARKETS.to_vec())
+            .with_daily(daily.clone());
+        scheduler.tick(Some(utc(2026, 11, 6, 18, 0))).await;
+        assert!(daily.calls().is_empty());
+        // "skipped" rather than "done": the bar may or may not be there.
+        let status = scheduler.status().unwrap();
+        assert_eq!(status["markets"][0]["daily"]["session"], "2026-11-05");
+        assert_eq!(status["markets"][0]["daily"]["state"], "skipped");
+    }
+
+    #[tokio::test]
+    async fn a_new_session_rearms_the_daily_pull() {
+        let daily = DailyRecorder::new(MarketRun::new(true, "refreshed", ""));
+        let scheduler = RefreshScheduler::new(schedule(), ok_runner(), MARKETS.to_vec())
+            .with_daily(daily.clone());
+        scheduler.tick(Some(utc(2026, 11, 6, 0, 15))).await;
+        scheduler.tick(Some(utc(2026, 11, 7, 0, 15))).await;
+        assert_eq!(
+            us_sessions(&daily.calls()),
+            vec![date(2026, 11, 5), date(2026, 11, 6)]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_daily_runner_the_quote_loop_is_unchanged() {
+        let runner = ok_runner();
+        let scheduler = RefreshScheduler::new(schedule(), runner.clone(), MARKETS.to_vec());
+        let actions = scheduler.tick(Some(utc(2026, 11, 6, 0, 15))).await;
+        // The ASX is open at this hour, so the quote loop still runs -- but nothing is pulled
+        // by date and the status carries an idle daily block.
+        assert!(!runner.calls().is_empty());
+        assert!(actions.iter().all(|action| action["job"] != "daily"));
+        let status = scheduler.status().unwrap();
+        assert!(status["markets"][0]["daily"]["session"].is_null());
+        assert_eq!(status["markets"][0]["daily"]["state"], "idle");
     }
 }

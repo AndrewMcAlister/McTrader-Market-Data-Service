@@ -24,7 +24,7 @@ error codes, and the traps that produce wrong code if ignored.
 | `POST /profile` | company profile for up to 25 listings | REST |
 | `GET /todays-data-is-available`, `GET /todays-big-movers` | today's observation, ranked movers | REST |
 | `GET /market/*`, `GET /trading_sessions`, `GET /schedule`, `POST /schedule/run` | the market clock and the collection schedule | REST |
-| `POST /refresh`, `POST /secrets/eodhd`, `GET /stats`, `GET /healthz`, `POST /admin/shutdown` | operations | REST |
+| `POST /refresh`, `POST /secrets/eodhd`, `GET /stats`, `GET /healthz` | operations | REST |
 | `/mcp` (separate binary, optional) | the original four products as MCP tools | MCP |
 
 The four new routes are **REST only**: they are not exposed as MCP tools, because they are
@@ -701,7 +701,6 @@ does not pull by date and does not touch `daily`.
 |---|---|
 | `GET /healthz` | `{"status","version","vendor_configured","key_source","database","database_ok","database_error"}` |
 | `GET /stats` | counters, process vendor units, row counts, and **`usage_today`** from the spend ledger |
-| `POST /admin/shutdown` | stop the process from inside it — what `stop.bat` calls |
 | `GET /docs` | OpenAPI UI |
 
 ### Tell it who you are: `X-MarketData-Caller`

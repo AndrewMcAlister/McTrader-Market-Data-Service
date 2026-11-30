@@ -4,12 +4,7 @@
 //! so failures are reported as fields, never as an error response. `/stats` is the exception
 //! only for an unreadable *store count*, which is the whole body it was asked for.
 
-use std::net::SocketAddr;
-use std::time::Duration;
-
-use axum::extract::connect_info::ConnectInfo;
-use axum::extract::{Extension, State};
-use axum::http::StatusCode;
+use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::NaiveDate;
@@ -92,43 +87,6 @@ pub async fn stats(State(state): State<AppState>) -> Response {
     }
 
     Json(payload).into_response()
-}
-
-/// Stop this process from inside it.
-///
-/// Nothing in an interactive shell can terminate a session-0 service, but a process can always
-/// end itself. This is the last resort for a wedged child; it does *not* stop the Windows
-/// service, because NSSM restarts an exited process after five seconds. `stop.bat` is the
-/// command that means "stay down".
-///
-/// The 400 ms delay lets this response leave the process before the hook runs, exactly as the
-/// source service's `threading.Timer(0.4, os._exit)` did. A test builds no hook, so calling
-/// this endpoint in a test has no side effect.
-pub async fn shutdown(
-    State(state): State<AppState>,
-    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
-) -> Response {
-    let requested_by = connect
-        .map(|Extension(ConnectInfo(address))| address.ip().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    tracing::warn!("shutdown requested via /admin/shutdown by {requested_by}");
-
-    let shared = state.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        shared.request_shutdown();
-    });
-
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({
-            "ok": true,
-            "stopping": true,
-            "requested_by": requested_by,
-            "note": "the supervisor restarts this within ~5s; use stop.bat to stop the service",
-        })),
-    )
-        .into_response()
 }
 
 /// The `store.stats()` body, field for field.

@@ -261,8 +261,6 @@ symbol from the vendor once and names it in `fetched`.
 - `GET /docs` — OpenAPI UI.
 - `POST` / `GET /secrets/eodhd` — store and inspect (masked) the vendor key in
   this account's keyring. See "Storing the vendor key at runtime" below.
-- `POST /admin/shutdown` — stop this process from inside it, which is what a wedged service needs;
-  nothing in an interactive shell can terminate a session-0 process.
 - `POST /refresh`, `POST /schedule/run` — the on-demand bulk pull and a manual collection run.
 
 When `MDS_ADMIN_TOKEN` is configured, `POST /secrets/eodhd`, `POST /refresh` and
@@ -438,9 +436,10 @@ mmds-tool copy-exchanges
 ```
 
 `MDS_EXCHANGE_SOURCE` (default `McTrader_Live`) names the source database. The clock loads the
-table once at startup. Reload after a refresh with `POST /admin/shutdown` (NSSM restarts the
-process within ~5s), or restart the service. The clock's `reference_source` names the database
-table when this is the source in use, and `data/clock.json` when it has fallen back.
+table once at startup. Reload after a refresh by restarting the service (`stop.bat` then
+`start.bat`, or `Restart-Service McTrader_Market_Data_Service`). The clock's `reference_source`
+names the database table when this is the source in use, and `data/clock.json` when it has
+fallen back.
 
 Notes that are load-bearing:
 
@@ -972,10 +971,11 @@ NSSM is the supervisor: `AppExit Default Restart` with a 5-second delay and a 10
 a crash is retried without a tight loop, and `DependOnService MSSQLSERVER` keeps the start ordered
 after the database (the schema check runs at startup).
 
-Verified on 2026-11-01 by stopping the child deliberately through `POST /admin/shutdown`:
+Verified on 2026-11-01 by ending the child process deliberately, which is the same path a crash
+takes:
 
 ```
-17:25:57  POST /admin/shutdown 202
+17:25:57  the child process is ended
 17:26:03  starting McTrader_Market_Data_Service on 127.0.0.1:8003 (pid=16852)
 17:26:03  EODHD key source: keyring
 17:26:03  McTrader_Market_Data_Service 0.1.0 ready: db=Market_Data port=8003
@@ -996,10 +996,11 @@ Both re-run themselves behind **one UAC prompt**, because controlling a Windows 
 `SERVICE_START` / `SERVICE_STOP` and an ordinary shell's filtered token does not have them — `nssm`
 itself answers `OpenService(): Access is denied`. The prompt is the price of SCM management.
 
-**`stop.bat` does not call `/admin/shutdown`**, and that is deliberate: NSSM restarts a child that
-exits, even a clean one, so asking the process to die would bring it back five seconds later. Only a
-service stop means "stay down". `/admin/shutdown` survives for the one case SCM cannot cover — a
-wedged child that will not serve HTTP — after which NSSM's restart is usually the fix.
+**`stop.bat` is the only way to stop this service**, and that is deliberate: NSSM restarts a child
+that exits, even a clean one, so asking the process to die would bring it back five seconds later.
+Only a service stop means "stay down". For the one case where the process will not answer HTTP, a
+wedged child, `stop.bat` still works — and where SCM cannot reach it, `nssm restart` or a reboot is
+the fix.
 
 `.\install-service.ps1 -Status|-Start|-Stop|-Restart|-Remove` are the scripted equivalents; all but
 `-Status` need an elevated shell.

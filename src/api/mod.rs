@@ -31,7 +31,7 @@ pub mod state;
 pub mod todays;
 
 pub use router::build_router;
-pub use state::{AppState, AppStore, Shared, ShutdownHook};
+pub use state::{AppState, AppStore, Shared};
 
 #[cfg(test)]
 mod tests;

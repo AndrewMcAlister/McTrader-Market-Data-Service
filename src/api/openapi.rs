@@ -76,16 +76,6 @@ pub fn document() -> Value {
                     }
                 }
             },
-            "/admin/shutdown": {
-                "post": {
-                    "tags": ["ops"],
-                    "summary": "Stop this process from inside it; the supervisor restarts it",
-                    "operationId": "shutdown_admin_shutdown_post",
-                    "responses": {
-                        "202": {"description": "Accepted", "content": {"application/json": {"schema": {"type": "object"}}}}
-                    }
-                }
-            },
             "/refresh": {
                 "post": {
                     "tags": ["market data"],

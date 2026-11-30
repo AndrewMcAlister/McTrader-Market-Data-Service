@@ -17,17 +17,17 @@
 //!    unreachable.
 //! 4. The market clock, from `dbo.Exchanges` when it answers and `data/clock.json` otherwise.
 //! 5. The product layer and the collection schedule.
-//! 6. Bind the port, log "ready", and serve until Ctrl+C or `/admin/shutdown`.
+//! 6. Bind the port, log "ready", and serve until Ctrl+C.
 //!
 //! The schedule starts only after the port is bound, so a tick cannot spend vendor units on a
 //! process that will immediately die because its port was already taken.
 //!
 //! # Shutdown
 //!
-//! NSSM's console stop method sends Ctrl+C. Both that and `/admin/shutdown` resolve to the
-//! same watch channel: axum finishes in-flight requests, then the scheduler is stopped and the
-//! process exits 0. There is no second service instance and no shared cache — the collection
-//! schedule, price snapshot and refresh gate are process-local by design.
+//! NSSM's console stop method sends Ctrl+C: axum finishes in-flight requests, then the
+//! scheduler is stopped and the process exits 0. There is no second service instance and no
+//! shared cache — the collection schedule, price snapshot and refresh gate are process-local by
+//! design.
 
 use std::io;
 use std::net::SocketAddr;
@@ -36,9 +36,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
-use tokio::sync::watch;
 
-use mmds::api::{build_router, AppState, AppStore, Shared, ShutdownHook};
+use mmds::api::{build_router, AppState, AppStore, Shared};
 use mmds::clock::{MarketClock, SystemClock};
 use mmds::config::{KeySource, Settings};
 use mmds::logging::{self, LOG_FILE_NAME};
@@ -89,8 +88,7 @@ async fn run(log_path: PathBuf) -> Result<(), Fatal> {
     log_missing_key(&settings);
 
     let market = Arc::new(load_clock(store.as_ref()).await?);
-    let (stop_sender, stop_receiver) = watch::channel(false);
-    let state = build_state(&settings, market, store, keys, stop_sender);
+    let state = build_state(&settings, market, store, keys);
     state.rebuild_products().await;
 
     let listener = bind(&settings).await?;
@@ -102,7 +100,7 @@ async fn run(log_path: PathBuf) -> Result<(), Fatal> {
         settings.db_database,
         settings.port
     );
-    serve(state.clone(), listener, stop_receiver).await?;
+    serve(state.clone(), listener).await?;
 
     if let Some(scheduler) = state.scheduler() {
         scheduler.stop();
@@ -160,23 +158,18 @@ async fn load_clock(store: &SqlServerStore) -> Result<MarketClock, Fatal> {
     Ok(clock)
 }
 
-/// One shared state, with the stop hook that `/admin/shutdown` and Ctrl+C both drive.
+/// One shared state: the store, the key ring and the clock every handler reads.
 fn build_state(
     settings: &Settings,
     market: Arc<MarketClock>,
     store: Arc<SqlServerStore>,
     keys: Arc<EodhdKeyStore>,
-    stop: watch::Sender<bool>,
 ) -> AppState {
-    let hook: ShutdownHook = Arc::new(move || {
-        let _ = stop.send(true);
-    });
     let store: Arc<dyn AppStore> = store;
     Arc::new(
         Shared::new(settings.clone(), market, Arc::new(SystemClock))
             .with_store(store)
-            .with_key_store(keys)
-            .with_shutdown(hook),
+            .with_key_store(keys),
     )
 }
 
@@ -196,26 +189,18 @@ fn warn_if_unscheduled(installed: bool) {
     }
 }
 
-async fn serve(
-    state: AppState,
-    listener: TcpListener,
-    stop: watch::Receiver<bool>,
-) -> io::Result<()> {
+async fn serve(state: AppState, listener: TcpListener) -> io::Result<()> {
     axum::serve(
         listener,
         build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(stopping(stop))
+    .with_graceful_shutdown(stopping())
     .await
 }
 
-/// Resolve when the process is asked to stop, whether by the admin endpoint or the console.
-async fn stopping(mut requested: watch::Receiver<bool>) {
-    if *requested.borrow() {
-        return;
-    }
-    tokio::select! {
-        _ = requested.changed() => {}
-        _ = tokio::signal::ctrl_c() => {}
+/// Resolve when the console asks the process to stop, so axum can finish in-flight requests.
+async fn stopping() {
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        tracing::error!("could not listen for Ctrl+C; not stopping gracefully: {error}");
     }
 }

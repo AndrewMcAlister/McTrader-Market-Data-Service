@@ -37,9 +37,6 @@ pub trait AppStore: MarketDataStore + ProductsStore + RefreshStore {}
 
 impl<T: ?Sized> AppStore for T where T: MarketDataStore + ProductsStore + RefreshStore {}
 
-/// Stop the process from inside it. The service binary installs the hook; tests leave it out.
-pub type ShutdownHook = Arc<dyn Fn() + Send + Sync>;
-
 /// The process-wide state handlers and the scheduler read.
 pub struct Shared {
     settings: RwLock<Settings>,
@@ -52,7 +49,6 @@ pub struct Shared {
     keys: Arc<EodhdKeyStore>,
     scheduler: RwLock<Option<Arc<RefreshScheduler>>>,
     admin_token: Option<String>,
-    shutdown: Option<ShutdownHook>,
 }
 
 impl Shared {
@@ -72,7 +68,6 @@ impl Shared {
                 .ok()
                 .map(|token| token.trim().to_string())
                 .filter(|token| !token.is_empty()),
-            shutdown: None,
         }
     }
 
@@ -102,11 +97,6 @@ impl Shared {
 
     pub fn with_admin_token(mut self, token: Option<String>) -> Self {
         self.admin_token = token.filter(|token| !token.trim().is_empty());
-        self
-    }
-
-    pub fn with_shutdown(mut self, hook: ShutdownHook) -> Self {
-        self.shutdown = Some(hook);
         self
     }
 
@@ -241,13 +231,6 @@ impl Shared {
             .products
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = built;
-    }
-
-    /// Ask the process to stop, when this state owns a stop hook.
-    pub fn request_shutdown(&self) {
-        if let Some(hook) = &self.shutdown {
-            hook();
-        }
     }
 }
 

@@ -6,10 +6,10 @@ REM ============================================================================
 REM
 REM  THIS STOPS THE SERVICE, NOT THE PROCESS.
 REM
-REM  POST /admin/shutdown is no longer how this is done. NSSM is installed with
-REM  "AppExit Default Restart", so a child that exits -- even cleanly, even on
-REM  purpose -- is started again five seconds later. Only a service stop tells
-REM  the supervisor to stay down.
+REM  There is no HTTP endpoint for this. NSSM is installed with "AppExit Default
+REM  Restart", so a child that exits -- even cleanly, even on purpose -- is
+REM  started again five seconds later. Only a service stop tells the supervisor
+REM  to stay down.
 REM
 REM  WHY THIS ASKS FOR ELEVATION
 REM
@@ -18,10 +18,10 @@ REM  of an ordinary shell does not have: nssm itself answers "OpenService():
 REM  Access is denied" even though the account is an administrator. So this
 REM  re-runs itself behind one UAC prompt. Nothing else in the project needs it.
 REM
-REM  If the child is wedged and the service will not stop, the process can still
-REM  end itself -- that is what /admin/shutdown is for:
-REM      curl -X POST http://127.0.0.1:8003/admin/shutdown
-REM  NSSM restarts it a few seconds later, which is usually the fix.
+REM  If the child is wedged and the service will not stop, end the process and
+REM  let the supervisor replace it:
+REM      Stop-Process -Name mmds-service
+REM  NSSM starts a fresh child a few seconds later, which is usually the fix.
 REM
 REM  For scripted use: .\install-service.ps1 -Stop   (elevated)
 REM ============================================================================

@@ -30,8 +30,6 @@ pub fn build_router(state: AppState) -> Router {
             "/secrets/eodhd",
             post(secrets::post_secret).get(secrets::get_secret),
         )
-        // -- stopping --------------------------------------------------------
-        .route("/admin/shutdown", post(ops::shutdown))
         // -- bulk refresh ----------------------------------------------------
         .route("/refresh", post(refresh::post_refresh))
         // -- the clock and the schedule --------------------------------------

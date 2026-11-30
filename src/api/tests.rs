@@ -531,16 +531,6 @@ async fn docs_and_the_openapi_document_are_served() {
     assert_eq!(spec.body["info"]["title"], "McTrader_Market_Data_Service");
 }
 
-#[tokio::test]
-async fn shutdown_is_accepted_with_the_source_note() {
-    let reply = call(&state(None), post_empty("/admin/shutdown")).await;
-    assert_eq!(reply.status, StatusCode::ACCEPTED);
-    assert_eq!(reply.body["ok"], true);
-    assert_eq!(reply.body["stopping"], true);
-    assert_eq!(reply.body["requested_by"], "unknown");
-    assert!(reply.body["note"].as_str().unwrap().contains("stop.bat"));
-}
-
 // ---------------------------------------------------------------------------
 // data endpoints
 // ---------------------------------------------------------------------------

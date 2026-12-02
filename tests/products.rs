@@ -1312,6 +1312,20 @@ mod egress {
         Value::Array(rows)
     }
 
+    /// The same bars repeated across `sessions` calendar days ending at `newest`, so a test can
+    /// build a tape that reaches back to the retention edge.
+    fn intraday_payload_sessions(newest: NaiveDate, sessions: usize, per_session: usize) -> Value {
+        let mut rows = Vec::new();
+        for offset in (0..sessions).rev() {
+            let day = newest - chrono::Duration::days(offset as i64);
+            let Value::Array(day_rows) = intraday_payload_on(day, per_session) else {
+                unreachable!("intraday_payload_on always returns an array");
+            };
+            rows.extend(day_rows);
+        }
+        Value::Array(rows)
+    }
+
     /// `count` native 5-minute rows from 14:30 UTC on 2026-11-12 (09:30 in New York).
     async fn mount_intraday(server: &MockServer, symbol: &str, count: usize) {
         mount_intraday_on(
@@ -1627,6 +1641,92 @@ mod egress {
 
         products.intraday(beyond()).await.unwrap();
         assert_eq!(requests(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_limit_larger_than_retention_is_fetched_once_then_served_from_the_tape() {
+        let server = MockServer::start().await;
+        let newest = NaiveDate::from_ymd_opt(2026, 11, 12).unwrap();
+        // Four-hour bars want 252 buckets -- 378 vendor days -- but the tape keeps 30 days.
+        // Before the edge rule the bucket count could never reach 252, so every request fetched,
+        // rewrote and re-pruned the same month of rows: the churn that deadlocked the tape.
+        Mock::given(method("GET"))
+            .and(path("/api/intraday/TTD.US"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(intraday_payload_sessions(newest, 30, 2)),
+            )
+            .mount(&server)
+            .await;
+        let (products, store, _) = setup(&server).await;
+        let wanted = symbols(&["TTD"]);
+        let request = || IntradayRequest {
+            symbols: &wanted,
+            timeframe: Timeframe::FourHour,
+            limit: 252,
+            allow_fetch: true,
+            exchange: None,
+            country_code: Some("US"),
+            from: None,
+            to: None,
+        };
+
+        let first = products.intraday(request()).await.unwrap();
+        assert_eq!(first.fetched, vec!["TTD".to_string()]);
+        assert_eq!(requests(&server).await, 1);
+        // Two 5m bars a session: one short 4h bucket a session, thirty sessions.
+        assert_eq!(first.bars["TTD"].rows.len(), 30);
+        assert_eq!(store.intraday_rows("US", "TTD"), 60);
+
+        let second = products.intraday(request()).await.unwrap();
+        assert_eq!(
+            requests(&server).await,
+            1,
+            "a tape at the retention edge is complete, not refetched on every call"
+        );
+        assert!(second.fetched.is_empty());
+        assert_eq!(second.provider, "cache");
+        assert_eq!(second.bars["TTD"].rows.len(), 30);
+    }
+
+    #[tokio::test]
+    async fn a_window_before_retention_answers_from_the_pull_but_persists_nothing() {
+        let server = MockServer::start().await;
+        // The clock is 12 Nov, so retention starts on 13 Oct. This window closed a month before
+        // the edge: writing it would only give the same request's prune something to delete.
+        let to = NaiveDate::from_ymd_opt(2026, 10, 10).unwrap();
+        let from = NaiveDate::from_ymd_opt(2026, 10, 8).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/api/intraday/TTD.US"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(intraday_payload_sessions(to, 3, 2)),
+            )
+            .mount(&server)
+            .await;
+        let (products, store, _) = setup(&server).await;
+        let wanted = symbols(&["TTD"]);
+
+        let answer = products
+            .intraday(IntradayRequest {
+                symbols: &wanted,
+                timeframe: Timeframe::FiveMin,
+                limit: 78,
+                allow_fetch: true,
+                exchange: None,
+                country_code: Some("US"),
+                from: Some(from),
+                to: Some(to),
+            })
+            .await
+            .unwrap();
+
+        // The vendor's answer is still served in full...
+        assert_eq!(answer.fetched, vec!["TTD".to_string()]);
+        assert_eq!(answer.bars["TTD"].rows.len(), 6);
+        // ...but nothing older than the edge is persisted, so the prune has nothing to chase
+        // and a scroll of this window cannot leave rows behind that are dead on arrival.
+        assert_eq!(store.intraday_writes(), 0);
+        assert_eq!(store.intraday_rows("US", "TTD"), 0);
+        assert!(store.intraday_pull("US", "TTD", from, to).is_none());
     }
 
     #[tokio::test]

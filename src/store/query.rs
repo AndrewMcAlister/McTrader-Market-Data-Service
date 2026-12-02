@@ -156,22 +156,27 @@ pub async fn query_rows(
     sql: &str,
     params: &[SqlParam],
 ) -> Result<Vec<Row>, StoreError> {
-    let bound = bind(params);
-    let mut attempt = 0usize;
+    let mut retry = BusyRetry::new();
     loop {
-        let failure = match client.query(sql, &bound).await {
-            Ok(stream) => match stream.into_first_result().await {
-                Ok(rows) => return Ok(rows),
-                Err(error) => StoreError::from(error),
-            },
-            Err(error) => StoreError::from(error),
+        let failure = match query_rows_once(client, sql, params).await {
+            Ok(rows) => return Ok(rows),
+            Err(failure) => failure,
         };
-        if attempt >= BUSY_RETRIES || !failure.is_busy() {
+        if !retry.again(&failure).await {
             return Err(failure);
         }
-        attempt += 1;
-        busy_backoff(attempt).await;
     }
+}
+
+/// One attempt of [`query_rows`], with no retry rule of its own.
+async fn query_rows_once(
+    client: &mut SqlConnection,
+    sql: &str,
+    params: &[SqlParam],
+) -> Result<Vec<Row>, StoreError> {
+    let bound = bind(params);
+    let stream = client.query(sql, &bound).await?;
+    Ok(stream.into_first_result().await?)
 }
 
 /// Run a statement that returns no rows and report how many rows it touched.
@@ -183,20 +188,57 @@ pub async fn execute(
     sql: &str,
     params: &[SqlParam],
 ) -> Result<u64, StoreError> {
-    let bound = bind(params);
-    let mut attempt = 0usize;
+    let mut retry = BusyRetry::new();
     loop {
-        match client.execute(sql, &bound).await {
-            Ok(result) => return Ok(result.total()),
-            Err(error) => {
-                let failure = StoreError::from(error);
-                if attempt >= BUSY_RETRIES || !failure.is_busy() {
-                    return Err(failure);
-                }
-                attempt += 1;
-                busy_backoff(attempt).await;
-            }
+        let failure = match execute_once(client, sql, params).await {
+            Ok(rows) => return Ok(rows),
+            Err(failure) => failure,
+        };
+        if !retry.again(&failure).await {
+            return Err(failure);
         }
+    }
+}
+
+/// Run a statement exactly once, without the retry rule.
+///
+/// A caller that owns an explicit transaction must use this instead of [`execute`]: a 1205
+/// rolls the *whole* transaction back before the error arrives, so resending one statement
+/// would leave it running in autocommit while the rest of the unit is gone. The following
+/// `COMMIT` would then fail with 3903 — a database error for a write that partly happened.
+/// Such a caller retries the whole unit with [`BusyRetry`] instead.
+pub async fn execute_once(
+    client: &mut SqlConnection,
+    sql: &str,
+    params: &[SqlParam],
+) -> Result<u64, StoreError> {
+    let bound = bind(params);
+    Ok(client.execute(sql, &bound).await?.total())
+}
+
+/// The retry budget for one restartable unit of work.
+///
+/// A caller loops: run the unit, and on failure ask [`BusyRetry::again`] whether to run it
+/// again after a backoff. The unit is whatever can be repeated whole — a single autocommit
+/// statement, or a transaction restarted at `BEGIN`. A 1205 rolled the victim back
+/// server-side and a 1222 left nothing committed, so a retry cannot duplicate a write.
+pub(crate) struct BusyRetry {
+    attempt: usize,
+}
+
+impl BusyRetry {
+    pub(crate) fn new() -> Self {
+        Self { attempt: 0 }
+    }
+
+    /// Whether a failed attempt is worth repeating; waits the backoff when it is.
+    pub(crate) async fn again(&mut self, failure: &StoreError) -> bool {
+        if self.attempt >= BUSY_RETRIES || !failure.is_busy() {
+            return false;
+        }
+        self.attempt += 1;
+        busy_backoff(self.attempt).await;
+        true
     }
 }
 
@@ -358,5 +400,24 @@ mod tests {
         assert_eq!(retry_delay_millis(2, 0), 100);
         assert_eq!(retry_delay_millis(2, 49), 149);
         assert_eq!(retry_delay_millis(3, 0), 200);
+    }
+
+    #[tokio::test]
+    async fn a_busy_failure_is_retried_until_the_budget_runs_out() {
+        let mut retry = BusyRetry::new();
+        let busy = StoreError::Busy(crate::error::StoreBusy::new("chosen as deadlock victim"));
+        assert!(retry.again(&busy).await, "first failure is retried");
+        assert!(retry.again(&busy).await, "second failure is retried");
+        assert!(!retry.again(&busy).await, "the budget is spent");
+    }
+
+    #[tokio::test]
+    async fn a_real_database_error_is_not_retried() {
+        let mut retry = BusyRetry::new();
+        assert!(
+            !retry
+                .again(&StoreError::database("constraint violation"))
+                .await
+        );
     }
 }

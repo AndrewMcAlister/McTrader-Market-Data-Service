@@ -425,11 +425,14 @@ The response is the newest `limit` buckets **inside the window**. A window holdi
 returns all of them: `limit` is a cap, not a promise.
 
 One reach limit to plan around: the tape holds `MDS_INTRADAY_RETENTION_DAYS` (30) of rows, while
-the vendor's 5-minute depth is 600 days. Paging past the retention still answers correctly, but
-what it fetches is pruned on the way out, so nothing is kept and every scroll of that window is
-billed again. A window that begins at or before the retention edge is never marked complete, and
-existing markers there are deleted with the tape, so a pruned window cannot be served as whole.
-Page back to within retention for a window that sticks.
+the vendor's 5-minute depth is 600 days. An undated request is fetched from that edge, never
+deeper: `limit` is a cap, so asking for more buckets than retention can hold answers with what
+retention holds, and that tape is refreshed at the TTL rather than re-fetched on every request.
+Paging past the retention still answers correctly, but what it fetches is dropped on the way out,
+so nothing is kept and every scroll of that window is billed again. A window that begins at or
+before the retention edge is never marked complete, and existing markers there are deleted with
+the tape, so a pruned window cannot be served as whole. Page back to within retention for a
+window that sticks.
 
 The tape lives in the service's own table (`IntradayBar5Min`, native 5-minute rows only) and is
 refreshed when it is older than `MDS_INTRADAY_TTL_SECONDS` (300) or cannot supply a complete

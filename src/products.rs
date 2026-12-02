@@ -2031,9 +2031,13 @@ impl Products {
         // Markers age out with the tape. A window that begins at or before this date may already
         // have had its oldest rows pruned, so a marker for it is not evidence of a complete
         // answer — requiring `from >` the edge is the conservative side of that boundary.
-        let retention_start = today - Duration::days(self.settings.intraday_retention_days.max(1));
+        let retention_days = self.settings.intraday_retention_days.max(1);
+        let retention_start = today - Duration::days(retention_days);
+        // The oldest instant the tape keeps. One value serves the fetch clamp, the write filter
+        // and the prune, so a row cannot be fetched under one edge and deleted under another.
+        let cutoff = now - Duration::days(retention_days);
         // The same window in the vendor's units, settled once for the whole batch.
-        let range = vendor_range(span, timeframe, limit, now);
+        let range = vendor_range(span, timeframe, limit, now, cutoff);
 
         let mut bars: BTreeMap<String, BarsEntry> = BTreeMap::new();
         let mut fetched: Vec<String> = Vec::new();
@@ -2051,9 +2055,11 @@ impl Products {
                 .get_intraday_bars(&market, symbol, needed, span)
                 .await?;
             let stored_bars = aggregate(&rows_from_stored(&stored), timeframe, zone_of);
-            // The old completeness test: enough buckets to answer, on a tape that may be served.
-            // A window narrower than `limit` can never satisfy it, even after a full pull.
-            let enough = stored_bars.len() >= take
+            // Enough buckets to answer, on a tape that may be served. An undated request for more
+            // buckets than retention can hold never reaches `take`; once its tape runs back to the
+            // retention edge it holds everything this service keeps, so it counts as complete.
+            let enough = (stored_bars.len() >= take
+                || tape_reaches_retention_edge(&stored, window.is_none(), cutoff))
                 && (settled || tape_is_fresh(&stored, now, self.settings.intraday_ttl_seconds));
             // ...so a narrow window asks the marker whether this exact pull happened. Only when
             // the tape cannot answer: a marker reads one indexed row and is not worth a round
@@ -2090,7 +2096,8 @@ impl Products {
                     .fetch_intraday(client, symbol, &market, timeframe, range)
                     .await?;
                 if !native.is_empty() {
-                    self.write_intraday(symbol, &market, &native).await?;
+                    self.write_intraday(symbol, &market, &native, cutoff)
+                        .await?;
                 }
                 // The marker is the fact the bar count cannot carry: this exact window was
                 // fetched. Recorded after the rows are written, and for an empty answer too —
@@ -2142,7 +2149,6 @@ impl Products {
         }
 
         if pulled {
-            let cutoff = now - Duration::days(self.settings.intraday_retention_days.max(1));
             match self.store.prune_intraday(cutoff).await {
                 Ok(0) => {}
                 Ok(deleted) => {
@@ -2207,14 +2213,20 @@ impl Products {
     ///
     /// Only the native 5m rows are stored: the aggregates are recomputed on read, because a
     /// stored bucket could disagree with the bars it came from after a re-pull.
+    ///
+    /// Rows older than `cutoff` are dropped rather than written and pruned a statement later.
+    /// A paged window before the retention edge is still answered from the pull; persisting it
+    /// would only add dead weight and lock churn to a table that is about to delete it.
     async fn write_intraday(
         &self,
         symbol: &str,
         market: &str,
         rows: &[IntradayRow],
+        cutoff: NaiveDateTime,
     ) -> Result<(), ProductError> {
         let writes: Vec<IntradayBarWrite> = rows
             .iter()
+            .filter(|row| row.ts_utc >= cutoff)
             .map(|row| IntradayBarWrite {
                 symbol: symbol.to_string(),
                 exchange: Some(market.to_string()),
@@ -2229,6 +2241,9 @@ impl Products {
                 adjusted: false,
             })
             .collect();
+        if writes.is_empty() {
+            return Ok(());
+        }
         self.store.upsert_intraday(writes).await?;
         Ok(())
     }
@@ -2627,14 +2642,19 @@ fn utc_span(window: SessionWindow, zone: Tz) -> UtcSpan {
 /// The span to ask the vendor for, in its own units: epoch seconds, both ends the bar's opening.
 ///
 /// Derived once per request rather than per symbol, because every symbol in a batch pages the
-/// same window. A paged request asks for that window; an unbounded one asks for the trailing span
+/// same window. A paged request asks for that window; an undated one asks for the trailing span
 /// [`Timeframe::window_days`] has always used, measured from the caller's request instant rather
 /// than a fresh clock read, so the fetch and the bars derived from it stand on one instant.
+///
+/// An undated span is clamped to `cutoff`, the oldest instant retention keeps. Fetching deeper
+/// would write rows only for the prune to delete them, while the bar count could never reach
+/// `limit` — so the tape would look incomplete and be fetched again on every request.
 fn vendor_range(
     span: Option<UtcSpan>,
     timeframe: Timeframe,
     limit: i64,
     now: NaiveDateTime,
+    cutoff: NaiveDateTime,
 ) -> (i64, i64) {
     match span {
         Some(span) => (
@@ -2643,9 +2663,35 @@ fn vendor_range(
         ),
         None => {
             let end = now.and_utc().timestamp();
-            (end - timeframe.window_days(limit) * 86_400, end)
+            let start =
+                (end - timeframe.window_days(limit) * 86_400).max(cutoff.and_utc().timestamp());
+            (start, end)
         }
     }
+}
+
+/// How far inside the retention edge an undated tape may stop and still count as complete.
+///
+/// A weekend, a holiday, or both hold no bars, so the oldest row of a full series sits a few
+/// days inside the edge; a week covers the longest such gap in the calendars this service reads.
+const RETENTION_EDGE_SLACK_DAYS: i64 = 7;
+
+/// Whether an undated tape has run back to the edge of what retention keeps.
+///
+/// An undated request for more buckets than the tape can hold would never satisfy `limit`, so
+/// the bar count alone would refetch, rewrite and re-prune the same rows on every call — the
+/// churn that deadlocked the intraday tape against itself. Once the oldest stored row reaches
+/// the edge, the tape holds everything this service is willing to keep and the TTL decides when
+/// the live end is refreshed. `stored` is ascending, so its first row is the oldest.
+fn tape_reaches_retention_edge(
+    stored: &[StoredIntradayBar],
+    undated: bool,
+    cutoff: NaiveDateTime,
+) -> bool {
+    undated
+        && stored
+            .first()
+            .is_some_and(|bar| bar.ts_utc <= cutoff + Duration::days(RETENTION_EDGE_SLACK_DAYS))
 }
 
 /// Whether the stored tape was fetched recently enough to answer.

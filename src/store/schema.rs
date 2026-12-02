@@ -129,6 +129,32 @@ mod tests {
     }
 
     #[test]
+    fn the_prune_index_is_guarded_outside_the_table_body_so_old_databases_gain_it() {
+        // The prune deletes by TsUtc alone, which is not a leading column of either existing
+        // index. Without this one it scans the tape and deadlocks against concurrent MERGEs.
+        // It must sit outside `IF OBJECT_ID(...) IS NULL`: a database created before the index
+        // existed only gains it if the guard runs on every start.
+        let create = SCHEMA_SQL
+            .split("CREATE TABLE dbo.IntradayBar5Min")
+            .nth(1)
+            .expect("the IntradayBar5Min CREATE");
+        let body = &create[..create.find("\nGO").expect("the table batch's end")];
+        assert!(
+            !body.contains("IX_IntradayBar5Min_TsUtc"),
+            "the prune index must not be trapped inside the CREATE TABLE guard: {body}"
+        );
+
+        let batch = script_batches(SCHEMA_SQL)
+            .into_iter()
+            .find(|batch| batch.contains("IX_IntradayBar5Min_TsUtc"))
+            .expect("the TsUtc index batch");
+        assert!(batch.contains("IF NOT EXISTS"));
+        assert!(batch.contains("object_id = OBJECT_ID('dbo.IntradayBar5Min')"));
+        assert!(batch.contains("CREATE NONCLUSTERED INDEX IX_IntradayBar5Min_TsUtc"));
+        assert!(batch.contains("ON dbo.IntradayBar5Min (TsUtc)"));
+    }
+
+    #[test]
     fn the_screener_tariff_row_is_guarded_and_flat_five() {
         assert!(SCHEMA_SQL.contains("RequestType = N''/screener''"));
         assert!(SCHEMA_SQL.contains("N''flat'', 5"));

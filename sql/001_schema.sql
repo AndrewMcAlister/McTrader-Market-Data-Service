@@ -526,6 +526,21 @@ BEGIN
 END
 GO
 
+/* The retention prune deletes by TsUtc alone, and TsUtc is not a leading column of the
+   primary key or of IX_IntradayBar5Min_Symbol. Without this index every prune scans the
+   whole tape, taking update locks across rows a concurrent MERGE is writing -- which is how
+   /bars/intraday deadlocked against itself. The guard is deliberately outside the CREATE
+   TABLE block above: ensure_schema runs this script on every start, so a database created
+   before this index existed gains it on the next boot. */
+IF NOT EXISTS (
+    SELECT 1 FROM sys.indexes
+     WHERE object_id = OBJECT_ID('dbo.IntradayBar5Min')
+       AND name = 'IX_IntradayBar5Min_TsUtc'
+)
+    CREATE NONCLUSTERED INDEX IX_IntradayBar5Min_TsUtc
+        ON dbo.IntradayBar5Min (TsUtc);
+GO
+
 IF NOT EXISTS (SELECT 1 FROM dbo.TableDoc WHERE TableName = 'IntradayBar5Min')
     INSERT INTO dbo.TableDoc (TableName, Grain, Purpose, RowCountNote, DataSource)
     VALUES ('IntradayBar5Min',

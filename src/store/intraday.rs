@@ -14,17 +14,29 @@ use async_trait::async_trait;
 use chrono::{NaiveDate, NaiveDateTime};
 
 use super::connection::SqlServerStore;
-use super::error::StoreError;
+use super::error::{SqlConnection, StoreError};
 use super::keys::required_exchange_key;
 use super::models::{IntradayBarWrite, StoredIntradayBar, UtcSpan};
 use super::query::{
-    boolean, decimal, execute, integer, query_rows, required_integer, required_text, timestamp,
-    SqlParam,
+    boolean, decimal, execute, execute_once, integer, query_rows, required_integer, required_text,
+    timestamp, BusyRetry, SqlParam,
 };
 use super::sql::{rows_per_statement, values_rows};
 
 /// Parameters per staged row: the nine columns a writer states.
 const INTRADAY_PARAMS_PER_ROW: usize = 9;
+
+/// Rows removed by one prune statement.
+///
+/// A single `DELETE` of the whole backlog scans the tape and takes update/exclusive locks as
+/// it goes, while requests `MERGE` into the recent end of the same table — which is how the
+/// intraday endpoint deadlocked against itself. Small batches hold those locks briefly, and
+/// the `TsUtc` index turns each batch into a range seek instead of a scan.
+const PRUNE_BATCH_ROWS: usize = 5_000;
+
+/// Batches one prune call may run. A larger backlog continues on the next pull rather than
+/// keeping a request (and its pooled connection) busy cleaning up history.
+const PRUNE_BATCHES_PER_CALL: usize = 20;
 
 /// The source recorded on rows this endpoint writes.
 pub const INTRADAY_SOURCE: &str = "eodhd";
@@ -172,29 +184,39 @@ impl IntradayRepository for SqlServerStore {
         let attempted = payload.len();
 
         let mut client = self.connection().await?;
-        client.begin_transaction().await?;
-        for chunk in payload.chunks(rows_per_statement(INTRADAY_PARAMS_PER_ROW)) {
-            let sql = merge_intraday_sql(chunk.len());
-            let params: Vec<SqlParam> = chunk.iter().flatten().cloned().collect();
-            if let Err(error) = execute(&mut client, &sql, &params).await {
-                let _ = client.rollback_transaction().await;
-                return Err(error);
+        // A 1205 can arrive from `BEGIN`, any chunk or `COMMIT`, and the server has already
+        // rolled the failed attempt back whole. Only restarting the transaction is safe:
+        // resending one statement inside it would run in autocommit, and the following
+        // `COMMIT` would fail with 3903 after part of the tape had landed.
+        let mut retry = BusyRetry::new();
+        loop {
+            match write_intraday_transaction(&mut client, &payload).await {
+                Ok(()) => break,
+                Err(failure) => {
+                    if !retry.again(&failure).await {
+                        return Err(failure);
+                    }
+                }
             }
         }
-        client.commit_transaction().await?;
         Ok(attempted)
     }
 
     async fn prune_intraday(&self, before: NaiveDateTime) -> Result<usize, StoreError> {
         let mut client = self.connection().await?;
-        let deleted = execute(
-            &mut client,
-            "DELETE FROM dbo.IntradayBar5Min WHERE TsUtc < @P1",
-            &[SqlParam::timestamp(before)],
-        )
-        .await?;
-        usize::try_from(deleted)
-            .map_err(|_| StoreError::database("the intraday prune reported a negative row count"))
+        let sql = prune_intraday_sql();
+        let mut total = 0usize;
+        for _ in 0..PRUNE_BATCHES_PER_CALL {
+            let deleted = execute(&mut client, &sql, &[SqlParam::timestamp(before)]).await?;
+            let deleted = usize::try_from(deleted).map_err(|_| {
+                StoreError::database("the intraday prune reported a negative row count")
+            })?;
+            total += deleted;
+            if deleted < PRUNE_BATCH_ROWS {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     async fn intraday_window_pull(
@@ -266,6 +288,42 @@ impl IntradayRepository for SqlServerStore {
             StoreError::database("the intraday window-pull prune reported a negative row count")
         })
     }
+}
+
+/// Write every parameter-bounded block in one transaction, or leave the tape untouched.
+///
+/// Called only through [`BusyRetry`], which restarts it from `BEGIN` after a lock race. The
+/// statements use [`execute_once`] because a retry *inside* the transaction would run outside
+/// it: a deadlock victim's transaction is rolled back before 1205 reaches the client.
+async fn write_intraday_transaction(
+    client: &mut SqlConnection,
+    payload: &[Vec<SqlParam>],
+) -> Result<(), StoreError> {
+    client.begin_transaction().await?;
+    let outcome: Result<(), StoreError> = async {
+        for chunk in payload.chunks(rows_per_statement(INTRADAY_PARAMS_PER_ROW)) {
+            let sql = merge_intraday_sql(chunk.len());
+            let params: Vec<SqlParam> = chunk.iter().flatten().cloned().collect();
+            execute_once(client, &sql, &params).await?;
+        }
+        client.commit_transaction().await?;
+        Ok(())
+    }
+    .await;
+    if outcome.is_err() {
+        // A deadlock victim is already rolled back; a lock timeout may still hold the
+        // transaction open, and the retry has to begin a fresh one on this connection.
+        let _ = client.rollback_transaction().await;
+    }
+    outcome
+}
+
+/// One bounded prune statement.
+///
+/// `TOP` takes a literal: SQL Server wants a constant in that position, and keeping the batch
+/// size in [`PRUNE_BATCH_ROWS`] means the test can check the two agree.
+fn prune_intraday_sql() -> String {
+    format!("DELETE TOP ({PRUNE_BATCH_ROWS}) FROM dbo.IntradayBar5Min WHERE TsUtc < @P1")
 }
 
 /// The tail of one series, ascending. `rn` is chosen descending so the newest rows survive the
@@ -392,6 +450,19 @@ mod tests {
             intraday_params(&write(None)).unwrap_err(),
             StoreError::Invalid(_)
         ));
+    }
+
+    #[test]
+    fn the_prune_deletes_bounded_batches_by_instant() {
+        // The retention index on TsUtc is what makes each batch a seek; the bound is what keeps
+        // one statement from scanning (and locking) the whole tape while MERGEs are writing.
+        let sql = prune_intraday_sql();
+        assert!(sql.starts_with("DELETE TOP ("));
+        assert!(sql.contains(&format!("TOP ({PRUNE_BATCH_ROWS})")));
+        assert!(sql.contains("WHERE TsUtc < @P1"));
+        assert_eq!(sql.matches("@P").count(), 1);
+        // Not the unbounded delete this replaced: a whole-tape DELETE is what deadlocked.
+        assert!(!sql.contains("DELETE FROM"));
     }
 
     #[test]

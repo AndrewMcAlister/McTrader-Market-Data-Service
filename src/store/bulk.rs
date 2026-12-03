@@ -16,6 +16,30 @@ use super::connection::SqlServerStore;
 use super::error::StoreError;
 use super::query::{date, execute, query_rows, required_integer, SqlParam};
 
+/// The row-count floor, as a fraction of the previous completed session's, below which a bulk
+/// pull is treated as partial.
+///
+/// The live evidence is 1,881 rows in `DailySnapshot` against the ~27,714 a completed pull
+/// writes — 7%, not 90% — so a half separates a partial write from a quiet session with room to
+/// spare. A first pull has no baseline and is trusted; a pull of nothing is never complete.
+pub const BULK_MIN_COMPLETENESS_RATIO: f64 = 0.5;
+
+/// Whether a pull wrote enough rows to be called whole.
+///
+/// A first pull has no baseline and is trusted; a pull of nothing never is. Otherwise the floor
+/// is [`BULK_MIN_COMPLETENESS_RATIO`] of the previous completed session's count.
+pub fn bulk_pull_is_complete(written: usize, baseline: Option<i64>) -> bool {
+    if written == 0 {
+        return false;
+    }
+    match baseline {
+        Some(baseline) if baseline > 0 => {
+            written as f64 >= baseline as f64 * BULK_MIN_COMPLETENESS_RATIO
+        }
+        _ => true,
+    }
+}
+
 /// One completed whole-market pull.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BulkPullMarker {

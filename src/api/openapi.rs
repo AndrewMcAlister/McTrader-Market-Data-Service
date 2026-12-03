@@ -335,7 +335,7 @@ pub fn document() -> Value {
                     "tags": ["market data"],
                     "summary": "Whole-market closes for one to ten sessions",
                     "operationId": "post_bulk_bars_bulk_post",
-                    "description": "`c` is the split-adjusted close. A session is served from the cache only when a completed pull is recorded for it: a partial session silently changes every derived return that reads it. A pull that is materially short of the previous completed session is returned with its key in `partial` and writes no completeness marker, so a later cache read re-asks the vendor.",
+                    "description": "`c` is the split-adjusted close; `cr` is the raw print when the pull carried one. `change_pct` is the move against the previous completed session, measured on the two raw prints when both sides have one and on the two adjusted closes otherwise; it is null when there is no previous completed session, the symbol did not trade in it, or its close was not positive. A session is served from the cache only when a completed pull is recorded for it (the daily `POST /refresh` records the same marker); a partial session silently changes every derived return that reads it. A pull that is materially short of the previous completed session is returned with its key in `partial` and writes no completeness marker, so a later cache read re-asks the vendor.",
                     "requestBody": {"required": true, "content": {"application/json": {
                         "schema": {"$ref": "#/components/schemas/BulkRequest"},
                         "examples": {
@@ -344,7 +344,7 @@ pub fn document() -> Value {
                         }
                     }}},
                     "responses": {
-                        "200": {"description": "One entry per requested date key, keyed as the caller spelled it", "content": {"application/json": {"schema": {"type": "object"}}}},
+                        "200": {"description": "One entry per requested date key, keyed as the caller spelled it. Each row carries `c` (adjusted), `cr` (raw, nullable) and `change_pct` (nullable).", "content": {"application/json": {"schema": {"type": "object"}}}},
                         "404": {"description": "The session is not pulled and fetching is off (`not-pulled`)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
                         "422": {"description": "Validation Error", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HTTPValidationError"}}}},
                         "502": {"description": "The vendor failed", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},

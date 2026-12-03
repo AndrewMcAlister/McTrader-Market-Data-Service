@@ -54,9 +54,10 @@ use crate::providers::base::{number, ProviderBar, ProviderQuote};
 use crate::providers::eodhd_client::{bare_symbol, EodhdClient, EodhdStats};
 use crate::providers::router::{ProviderRouter, RouterStats};
 use crate::refresh::RefreshStore;
+use crate::store::bulk::bulk_pull_is_complete;
 use crate::store::models::{
-    CachedPrice, DailyBarWrite, IndicatorWrite, IntradayBarWrite, PriceRow, StoredBar,
-    StoredIndicator, StoredIntradayBar, UtcSpan,
+    CachedPrice, DailyBarWrite, IndicatorWrite, IntradayBarWrite, PriceRow, SessionClose,
+    StoredBar, StoredIndicator, StoredIntradayBar, UtcSpan,
 };
 use crate::store::{
     BulkPullRepository, DailyBarRepository, IndicatorRepository, IntradayRepository,
@@ -109,14 +110,6 @@ pub const PROFILE_CACHE_MAX_ENTRIES: usize = 4096;
 /// `eodhd_timeout_seconds` and the one transport retry inside `get_json`), about 300 s. That
 /// bound is part of the contract: a caller's client timeout must exceed it.
 pub const PROFILE_CONCURRENCY: usize = 5;
-
-/// The row-count floor, as a fraction of the previous completed session's, below which a bulk
-/// pull is treated as partial.
-///
-/// The live evidence is 1,881 rows in `DailySnapshot` against the ~27,714 a completed pull
-/// writes — 7%, not 90% — so a half separates a partial write from a quiet session with room to
-/// spare. A first pull has no baseline and is trusted; a pull of nothing is never complete.
-pub const BULK_MIN_COMPLETENESS_RATIO: f64 = 0.5;
 
 /// Calendar days a session depth spans, for counting how much history a symbol holds: seven
 /// for five is the weekend, and forty days of margin covers the holidays in between.
@@ -556,10 +549,19 @@ impl BulkDateKey {
     }
 }
 
-/// One symbol's close in a bulk answer. The short key is `/bars`'s contract shape.
+/// One symbol's close in a bulk answer. The short keys are `/bars`'s contract shape.
+///
+/// `c` stays the adjusted close, because return windows are computed from that
+/// series. `cr` is the raw print when the pull carried one, and `change_pct` is
+/// the move against the previous completed session, measured on the raw prints
+/// where both sides have one. `change_pct` is `None` when there is no previous
+/// completed session, the symbol did not trade in it, or its close was not
+/// positive.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BulkClose {
     pub c: f64,
+    pub cr: Option<f64>,
+    pub change_pct: Option<f64>,
 }
 
 /// One session in a bulk answer: the session the service resolved, and every symbol's close.
@@ -2266,6 +2268,11 @@ impl Products {
         let mut response_dates: BTreeMap<String, BulkSession> = BTreeMap::new();
         let mut partial: Vec<String> = Vec::new();
         let mut fetched_any = false;
+        // The previous completed session's closes, keyed by its date. A request
+        // for several adjacent dates reads the same previous session more than
+        // once, and each read is a database query rather than a vendor call.
+        let mut previous_closes: HashMap<NaiveDate, BTreeMap<String, SessionClose>> =
+            HashMap::new();
 
         for key in dates {
             let requested = key.as_requested();
@@ -2305,7 +2312,14 @@ impl Products {
                     requested,
                     BulkSession {
                         session: pulled.session.to_string(),
-                        rows: pulled.rows,
+                        rows: session_rows_with_change(
+                            &*self.store,
+                            &market,
+                            pulled.session,
+                            pulled.rows,
+                            &mut previous_closes,
+                        )
+                        .await?,
                     },
                 );
                 continue;
@@ -2316,7 +2330,14 @@ impl Products {
                 requested,
                 BulkSession {
                     session: session.to_string(),
-                    rows,
+                    rows: session_rows_with_change(
+                        &*self.store,
+                        &market,
+                        session,
+                        rows,
+                        &mut previous_closes,
+                    )
+                    .await?,
                 },
             );
         }
@@ -2820,39 +2841,83 @@ fn intraday_entry(
     }
 }
 
-/// Whether a pull wrote enough rows to be called whole.
-///
-/// A first pull has no baseline and is trusted; a pull of nothing never is. Otherwise the floor
-/// is [`BULK_MIN_COMPLETENESS_RATIO`] of the previous completed session's count.
-fn bulk_pull_is_complete(written: usize, baseline: Option<i64>) -> bool {
-    if written == 0 {
-        return false;
-    }
-    match baseline {
-        Some(baseline) if baseline > 0 => {
-            written as f64 >= baseline as f64 * BULK_MIN_COMPLETENESS_RATIO
-        }
-        _ => true,
-    }
-}
-
-/// One session's closes in the response shape.
+/// One session's closes as the store carries them.
 async fn session_closes(
     store: &dyn ProductsStore,
     market: &str,
     session: NaiveDate,
+) -> Result<BTreeMap<String, SessionClose>, ProductError> {
+    store
+        .session_closes(market, session)
+        .await
+        .map_err(ProductError::from)
+}
+
+/// One session in the response shape, with its move from the previous completed session.
+///
+/// The previous session must itself carry a completed-pull marker: an
+/// unmarked session is a partial write, and measuring a market-wide move
+/// against it would silently publish a percentage nobody can trust. A missing
+/// previous marker, a symbol absent from it, and a non-positive prior close all
+/// leave `change_pct` as `None`; the close is still served either way.
+async fn session_rows_with_change(
+    store: &dyn ProductsStore,
+    market: &str,
+    session: NaiveDate,
+    current: BTreeMap<String, SessionClose>,
+    previous_cache: &mut HashMap<NaiveDate, BTreeMap<String, SessionClose>>,
 ) -> Result<BTreeMap<String, BulkClose>, ProductError> {
-    let rows = store.session_closes(market, session).await?;
-    Ok(rows
+    let previous_session = store
+        .latest_bulk_pull_before(market, session)
+        .await?
+        .map(|marker| marker.session);
+    if let Some(previous_session) = previous_session {
+        if !previous_cache.contains_key(&previous_session) {
+            let rows = session_closes(store, market, previous_session).await?;
+            previous_cache.insert(previous_session, rows);
+        }
+    }
+    let previous = previous_session
+        .as_ref()
+        .and_then(|previous_session| previous_cache.get(previous_session));
+
+    Ok(current
         .into_iter()
-        .map(|(symbol, close)| (symbol, BulkClose { c: close }))
+        .map(|(symbol, row)| {
+            let change_pct = previous.and_then(|rows| {
+                let before = rows.get(&symbol)?;
+                // Use the two raw prints only when both sides state one. Mixing a
+                // raw close with an adjusted one would measure a split, not a move.
+                let (now, then) = match (positive(row.raw_close), positive(before.raw_close)) {
+                    (Some(now), Some(then)) => (now, then),
+                    _ => (row.close, before.close),
+                };
+                (then > 0.0 && now > 0.0 && now.is_finite()).then(|| (now / then - 1.0) * 100.0)
+            });
+            (
+                symbol,
+                BulkClose {
+                    c: row.close,
+                    cr: row.raw_close,
+                    change_pct,
+                },
+            )
+        })
         .collect())
+}
+
+/// A positive, finite price, or `None`.
+///
+/// A zero close makes every derived return undefined, and a negative one
+/// inverts the comparison the caller is about to make.
+fn positive(value: Option<f64>) -> Option<f64> {
+    value.filter(|value| value.is_finite() && *value > 0.0)
 }
 
 /// What one pull of a whole session produced.
 struct PulledSession {
     session: NaiveDate,
-    rows: BTreeMap<String, BulkClose>,
+    rows: BTreeMap<String, SessionClose>,
     complete: bool,
 }
 

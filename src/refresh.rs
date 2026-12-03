@@ -36,13 +36,18 @@ use crate::error::ProviderFailure;
 use crate::jobs::daily::{PullSummary, RebuildSummary};
 use crate::presence::Presence;
 use crate::providers::eodhd_client::EodhdClient;
-use crate::store::{DailyBarRepository, IndicatorRepository, StoreError, UsageRepository};
+use crate::store::{
+    BulkPullRepository, DailyBarRepository, IndicatorRepository, StoreError, UsageRepository,
+};
 
 /// The repositories a refresh reads and writes.
-pub trait RefreshStore: DailyBarRepository + IndicatorRepository + UsageRepository {}
+pub trait RefreshStore:
+    DailyBarRepository + BulkPullRepository + IndicatorRepository + UsageRepository
+{
+}
 
 impl<T: ?Sized> RefreshStore for T where
-    T: DailyBarRepository + IndicatorRepository + UsageRepository
+    T: DailyBarRepository + BulkPullRepository + IndicatorRepository + UsageRepository
 {
 }
 

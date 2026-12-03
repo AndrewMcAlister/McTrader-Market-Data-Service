@@ -14,14 +14,17 @@ mod common;
 use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
 
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
 use common::{date, pinned_clock, FakeJobs, FakeStore, FakeVendor, TestClock};
 use mmds::config::Settings;
 use mmds::error::ProviderFailure;
-use mmds::jobs::daily::{PullSummary, RebuildSummary, SessionSummary};
+use mmds::jobs::daily::{pull_bulk, PullSummary, RebuildSummary, SessionSummary};
 use mmds::presence::Presence;
 use mmds::refresh::{
     bulk_request_type, is_fresh, refresh_daily_bars, RefreshFailure, RefreshGate, RefreshRequest,
-    RefreshStatus,
+    RefreshStatus, RefreshVendor,
 };
 
 fn settings() -> Settings {
@@ -389,6 +392,64 @@ async fn a_refresh_rebuilds_indicators_unless_told_not_to() {
         .unwrap();
     assert_eq!(outcome.indicators, None);
     assert_eq!(jobs.rebuilds(), 1);
+}
+
+/// A vendor answer with one adjusted row for 2026-11-11.
+struct OneRowVendor;
+
+#[async_trait]
+impl RefreshVendor for OneRowVendor {
+    async fn bulk_last_day(
+        &self,
+        _market: &str,
+        _session_date: Option<chrono::NaiveDate>,
+    ) -> Result<Vec<Value>, ProviderFailure> {
+        Ok(vec![json!({
+            "code": "AAPL.US",
+            "date": "2026-11-11",
+            "open": 230.0,
+            "high": 233.0,
+            "low": 229.0,
+            "close": 231.7,
+            "adjusted_close": 231.4,
+            "volume": 1_000,
+        })])
+    }
+
+    fn units_spent(&self) -> i64 {
+        0
+    }
+}
+
+#[tokio::test]
+async fn a_daily_pull_records_the_bulk_completeness_marker() {
+    let store = FakeStore::new();
+
+    let summary = pull_bulk(&store, &OneRowVendor, "US", Some(vec![date(2026, 11, 11)]))
+        .await
+        .unwrap();
+
+    assert_eq!(summary.rows_written, 1);
+    assert_eq!(
+        store.bulk_pulls(),
+        vec![(("US".to_string(), date(2026, 11, 11)), 1)]
+    );
+}
+
+#[tokio::test]
+async fn a_daily_pull_below_the_previous_session_is_not_marked_complete() {
+    let store = FakeStore::new();
+    store.seed_bulk_pull("US", date(2026, 11, 10), 20);
+
+    pull_bulk(&store, &OneRowVendor, "US", Some(vec![date(2026, 11, 11)]))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.bulk_pulls(),
+        vec![(("US".to_string(), date(2026, 11, 10)), 20)],
+        "one row against a twenty-row baseline is a partial pull"
+    );
 }
 
 #[tokio::test]

@@ -370,7 +370,10 @@ mod tests {
             &self,
             _exchange: &str,
             _session: NaiveDate,
-        ) -> Result<std::collections::BTreeMap<String, f64>, StoreError> {
+        ) -> Result<
+            std::collections::BTreeMap<String, crate::store::models::SessionClose>,
+            StoreError,
+        > {
             unimplemented!("the backfill never reads a session's closes")
         }
     }

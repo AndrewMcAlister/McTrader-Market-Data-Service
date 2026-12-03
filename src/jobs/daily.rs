@@ -35,9 +35,10 @@ use crate::domain::atr;
 use crate::providers::base::{number, text};
 use crate::providers::eodhd_client::{bare_symbol, normalise_exchange};
 use crate::refresh::{RefreshFailure, RefreshJobs, RefreshStore, RefreshVendor};
+use crate::store::bulk::bulk_pull_is_complete;
 use crate::store::keys::required_exchange_key;
 use crate::store::models::{DailyBarWrite, IndicatorWrite, SeriesKey, StoredBar};
-use crate::store::{DailyBarRepository, IndicatorRepository};
+use crate::store::{BulkPullRepository, DailyBarRepository, IndicatorRepository};
 
 /// The source stamped on rows this job writes.
 pub const BULK_SOURCE: &str = "eod-bulk";
@@ -134,7 +135,7 @@ pub async fn pull_bulk<S>(
     dates: Option<Vec<NaiveDate>>,
 ) -> Result<PullSummary, RefreshFailure>
 where
-    S: DailyBarRepository + ?Sized,
+    S: DailyBarRepository + BulkPullRepository + ?Sized,
 {
     // Normalised once, here: "ASX" and "AU" are the same exchange, an unknown one is refused
     // before a unit is spent, and the value written to the row is the one reads filter on.
@@ -184,6 +185,31 @@ where
         }
 
         let written = store.upsert_daily(payload).await?;
+        // Record the same completeness marker `/bars/bulk` reads. The daily
+        // refresh and the egress route pull the same vendor endpoint, so a
+        // session this refresh wrote whole must be readable from the cache
+        // afterwards; otherwise a later cache-only bulk read would re-pull it
+        // (and a percentage against it would have no trusted predecessor).
+        let baseline = store
+            .latest_bulk_pull_before(&market, resolved)
+            .await?
+            .map(|marker| marker.rows);
+        let complete = bulk_pull_is_complete(written, baseline);
+        if complete {
+            store
+                .record_bulk_pull(
+                    &market,
+                    resolved,
+                    i64::try_from(written).unwrap_or(i64::MAX),
+                    "eodhd",
+                )
+                .await?;
+        } else {
+            tracing::warn!(
+                "{market} session {resolved}: {written} rows against a baseline of \
+                 {baseline:?}; unmarked, so /bars/bulk will re-pull it"
+            );
+        }
         tracing::info!(
             "{market} session {resolved}: {} received, {written} written, \
              {unadjusted} without adjusted_close",

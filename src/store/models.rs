@@ -58,6 +58,18 @@ pub struct StoredBar {
     pub raw_close: Option<f64>,
 }
 
+/// One session's closes as `/bars/bulk` reads them.
+///
+/// `close` is the adjusted series and stays what the response's `c` carries.
+/// `raw_close` is the price that actually printed, when the pull carried one;
+/// the day's move is measured on the raw prints where they exist and falls back
+/// to the adjusted series otherwise.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SessionClose {
+    pub close: f64,
+    pub raw_close: Option<f64>,
+}
+
 /// One daily series: a ticker at one exchange.
 ///
 /// The pair is the cache key for bars and ATR, because `CBA` at the ASX and `CBA` in New York

@@ -412,7 +412,7 @@ verbatim with the Python reference — a database prepared for one is prepared f
 | `IndicatorCache` | symbol × exchange | precomputed ATR 14/20/22/26/50 for one exchange's series |
 | `IntradayBar5Min` | symbol × exchange × 5-minute bar | the owned intraday tape: native 5m rows only, unadjusted, pruned to `MDS_INTRADAY_RETENTION_DAYS` |
 | `IntradayWindowPull` | symbol × exchange × `from`..`to` | one row per **completed** intraday pull — the marker `/bars/intraday` reads for a window narrower than `limit`, pruned with the tape |
-| `BulkSnapshotPull` | market × session | one row per **completed** whole-market pull — the completeness marker `/bars/bulk` reads |
+| `BulkSnapshotPull` | market × session | one row per **completed** whole-market pull — the completeness marker `/bars/bulk` reads, written by both the egress route and the daily `POST /refresh` path |
 | `Exchanges` | one row per exchange | `Code`, `Timezone`, `Opens`, `Closes` in the exchange's own local time; copied from `McTrader_Live.dbo.Exchanges` by `mmds-tool copy-exchanges` and read by the market clock |
 
 The egress tables arrived with the egress routes. `IntradayBar5Min` stores only the vendor's

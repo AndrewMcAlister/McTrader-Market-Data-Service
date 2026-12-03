@@ -19,7 +19,7 @@ use chrono::NaiveDate;
 use super::connection::SqlServerStore;
 use super::error::{SqlConnection, StoreError};
 use super::keys::{normalise_symbols, read_exchange_key, required_exchange_key};
-use super::models::{DailyBarWrite, SeriesKey, SessionSymbolCount, StoredBar};
+use super::models::{DailyBarWrite, SeriesKey, SessionClose, SessionSymbolCount, StoredBar};
 use super::query::{
     boolean, date, decimal, execute, integer, query_rows, required_integer, required_text, text,
     SqlParam,
@@ -114,17 +114,16 @@ pub trait DailyBarRepository: Send + Sync {
     /// `DailySnapshot` in the job because the grouping and the count belong with the table.
     async fn symbols_with_min_sessions(&self, minimum: i64) -> Result<Vec<SeriesKey>, StoreError>;
 
-    /// One session's adjusted close per symbol, ordered by symbol.
+    /// One session's closes per symbol, ordered by symbol.
     ///
     /// This is `/bars/bulk`'s read: the whole market for one date, with no filter. `Close` is
-    /// the adjusted series, which is what a return window is computed from; the raw print in
-    /// `RawClose` is deliberately not exposed here because nothing consumes it through that
-    /// route.
+    /// the adjusted series, which is what a return window is computed from; `RawClose` rides
+    /// beside it so the same read can state the move that actually printed.
     async fn session_closes(
         &self,
         exchange: &str,
         session: NaiveDate,
-    ) -> Result<BTreeMap<String, f64>, StoreError>;
+    ) -> Result<BTreeMap<String, SessionClose>, StoreError>;
 }
 
 #[async_trait]
@@ -337,12 +336,12 @@ impl DailyBarRepository for SqlServerStore {
         &self,
         exchange: &str,
         session: NaiveDate,
-    ) -> Result<BTreeMap<String, f64>, StoreError> {
+    ) -> Result<BTreeMap<String, SessionClose>, StoreError> {
         let exchange = read_exchange_key(Some(exchange));
         let mut client = self.connection().await?;
         let rows = query_rows(
             &mut client,
-            "SELECT SymbolCode, [Close] FROM dbo.DailySnapshot \
+            "SELECT SymbolCode, [Close], [RawClose] FROM dbo.DailySnapshot \
               WHERE Exchange = @P1 AND SnapshotDate = @P2 \
               ORDER BY SymbolCode",
             &[SqlParam::text(&exchange), SqlParam::date(session)],
@@ -352,7 +351,13 @@ impl DailyBarRepository for SqlServerStore {
         for row in &rows {
             let symbol = required_text(row, 0, "SymbolCode")?.to_uppercase();
             if let Some(close) = decimal(row, 1)? {
-                closes.insert(symbol, close);
+                closes.insert(
+                    symbol,
+                    SessionClose {
+                        close,
+                        raw_close: decimal(row, 2)?,
+                    },
+                );
             }
         }
         Ok(closes)

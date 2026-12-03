@@ -467,21 +467,31 @@ FastAPI-shaped for a missing/unknown `timeframe`, a `limit` outside 1..500, a `f
   "provider": "cache",
   "partial": [],
   "dates": {
-    "latest":    {"session": "2026-11-11", "rows": {"AAPL": {"c": 231.4}, "MSFT": {"c": 512.7}}},
-    "2026-08-13": {"session": "2026-08-13", "rows": {"AAPL": {"c": 218.9}}}
+    "latest":    {"session": "2026-11-11", "rows": {
+      "AAPL": {"c": 231.4, "cr": 231.7, "change_pct": 4.84},
+      "MSFT": {"c": 512.7, "cr": 512.9, "change_pct": null}
+    }},
+    "2026-08-13": {"session": "2026-08-13", "rows": {
+      "AAPL": {"c": 218.9, "cr": 219.2, "change_pct": null}
+    }}
   }
 }
 ```
 
-`c` is the **adjusted** close: return windows are computed from the adjusted series. The served
-`dates` object is keyed by the requested key, so `"latest"` stays `"latest"` and its `session`
-names the session the service resolved.
+`c` is the **adjusted** close: return windows are computed from the adjusted series. `cr` is the
+raw print when the pull carried one. `change_pct` is the move against the previous completed
+session, measured on the two raw prints when both sides have one and on the two adjusted closes
+otherwise. It is `null` when there is no previous completed session, the symbol did not trade in
+it, or its close was not positive. The served `dates` object is keyed by the requested key, so
+`"latest"` stays `"latest"` and its `session` names the session the service resolved.
 
 **A cached session is served only when a completed pull is recorded for it.** The latest session
 in the daily table can be partial — 1,881 rows against ~27,714 — and a partial set silently
 changes every derived return that reads it. So:
 
 - a **completed** pull is marked and every later read of it is free and complete;
+- the daily `POST /refresh` path records the same marker for each session it wrote whole, so a
+  session collected at open + 45 is served from the cache by `/bars/bulk` immediately;
 - a pull **materially below** the previous completed session's row count (or empty) is upserted but
   **unmarked**, and its requested key is listed in `partial` on that response only;
 - `allow_fetch: false` on an unmarked session is `404 not-pulled`;
@@ -651,7 +661,10 @@ an empty or over-25 symbol list, or a missing/unknown `country_code`; 503 `vendo
 ATR rebuild (~2,866 symbols). Pull-only is about 10 seconds.
 
 **It is idempotent** — the pull upserts by (symbol, session), so running it twice is harmless — and it
-**does not double-spend**: a non-blocking lock makes the second concurrent caller `409 busy`.
+**does not double-spend**: a non-blocking lock makes the second concurrent caller `409 busy`. A session
+the refresh wrote whole is recorded in `BulkSnapshotPull`, so `/bars/bulk` serves it from cache and its
+`change_pct` can be measured without another vendor call; a pull materially below the previous
+session's count is left unmarked and re-pulled by the next bulk read.
 
 `expected_session` and `behind_expected` are the useful fields for monitoring. `expected_session` is
 what `data_service.sessions` says the exchange's clock allows; `behind_expected: true` means the vendor

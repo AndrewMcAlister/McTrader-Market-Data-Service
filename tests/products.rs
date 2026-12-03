@@ -22,7 +22,8 @@ use mmds::clock::{iso_naive, Clock};
 use mmds::domain::sessions::latest_completed_session;
 use mmds::error::MarketDataError;
 use mmds::presence::Presence;
-use mmds::products::{AtrRequest, ProductError, Products};
+use mmds::products::{AtrRequest, BulkClose, ProductError, Products};
+use serde_json::json;
 
 fn symbols(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| name.to_string()).collect()
@@ -34,6 +35,28 @@ async fn setup() -> (Products, Arc<FakeProvider>, Arc<FakeStore>, Arc<TestClock>
     let clock = pinned_clock();
     let products = build_products(store.clone(), &provider, clock.clone()).await;
     (products, provider, store, clock)
+}
+
+#[test]
+fn a_bulk_close_serializes_the_adjusted_raw_and_move() {
+    let row = BulkClose {
+        c: 231.4,
+        cr: Some(231.7),
+        change_pct: Some(4.84),
+    };
+    assert_eq!(
+        serde_json::to_value(row).unwrap(),
+        json!({"c": 231.4, "cr": 231.7, "change_pct": 4.84})
+    );
+    let unknown = BulkClose {
+        c: 10.0,
+        cr: None,
+        change_pct: None,
+    };
+    assert_eq!(
+        serde_json::to_value(unknown).unwrap(),
+        json!({"c": 10.0, "cr": null, "change_pct": null})
+    );
 }
 
 fn refusal(error: ProductError) -> MarketDataError {
@@ -889,7 +912,7 @@ mod egress {
     use mmds::error::MarketDataError;
     use mmds::products::{BulkDateKey, IntradayRequest, ProductError, Products, ProfileBatch};
     use mmds::providers::eodhd_client::EodhdClient;
-    use mmds::store::models::IntradayBarWrite;
+    use mmds::store::models::{DailyBarWrite, IntradayBarWrite};
     use serde_json::{json, Value};
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1849,6 +1872,27 @@ mod egress {
         BulkDateKey::Session(session)
     }
 
+    fn seeded_bar(
+        symbol: &str,
+        session: NaiveDate,
+        close: f64,
+        raw_close: Option<f64>,
+    ) -> DailyBarWrite {
+        DailyBarWrite {
+            symbol: symbol.to_string(),
+            exchange: Some("US".to_string()),
+            session,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            raw_close,
+            volume: Some(1_000_000),
+            source: Some("seed".to_string()),
+            adjusted: Some(raw_close.is_none()),
+        }
+    }
+
     #[tokio::test]
     async fn a_bulk_pull_writes_the_marker_and_the_next_read_is_a_cache_answer() {
         let server = MockServer::start().await;
@@ -1866,6 +1910,10 @@ mod egress {
         // `c` is the adjusted close: return windows are computed from that series.
         assert_eq!(first.dates["2026-11-11"].rows["AAPL"].c, 231.4);
         assert_eq!(first.dates["2026-11-11"].rows["MSFT"].c, 512.7);
+        // The raw print rides beside it; there is no earlier completed session
+        // to measure a move against, so the percentage is honestly absent.
+        assert_eq!(first.dates["2026-11-11"].rows["AAPL"].cr, Some(231.7));
+        assert!(first.dates["2026-11-11"].rows["AAPL"].change_pct.is_none());
         // The completeness fact is recorded, and the rows landed in DailySnapshot.
         assert_eq!(store.bulk_pulls().len(), 1);
         assert_eq!(store.daily_rows("US", "AAPL").len(), 1);
@@ -1874,6 +1922,99 @@ mod egress {
         assert_eq!(second.provider, "cache");
         assert_eq!(requests(&server).await, 1, "a marked session is free");
         assert_eq!(second.dates["2026-11-11"].rows["AAPL"].c, 231.4);
+    }
+
+    #[tokio::test]
+    async fn a_bulk_row_states_the_move_from_the_previous_completed_session() {
+        let server = MockServer::start().await;
+        mount_bulk(&server, "2026-11-11", bulk_payload()).await;
+        let (products, store, _) = setup(&server).await;
+        // AAPL printed 221.0 on the 10th; MSFT did not trade that session, so
+        // its move is unmeasurable and must stay absent rather than become 0%.
+        store.seed_daily(
+            "US",
+            "AAPL",
+            vec![seeded_bar("AAPL", date(2026, 11, 10), 220.0, Some(221.0))],
+        );
+        store.seed_bulk_pull("US", date(2026, 11, 10), 1);
+
+        let answer = products
+            .bulk_closes("US", &[bulk_at(date(2026, 11, 11))], true)
+            .await
+            .unwrap();
+
+        let aapl = &answer.dates["2026-11-11"].rows["AAPL"];
+        assert_eq!(aapl.c, 231.4);
+        assert_eq!(aapl.cr, Some(231.7));
+        let expected = (231.7 / 221.0 - 1.0) * 100.0;
+        assert!((aapl.change_pct.unwrap() - expected).abs() < 1e-9);
+        assert!(answer.dates["2026-11-11"].rows["MSFT"].change_pct.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_bulk_move_with_a_zero_previous_close_is_absent() {
+        let server = MockServer::start().await;
+        mount_bulk(&server, "2026-11-11", bulk_payload()).await;
+        let (products, store, _) = setup(&server).await;
+        store.seed_daily(
+            "US",
+            "AAPL",
+            vec![seeded_bar("AAPL", date(2026, 11, 10), 0.0, None)],
+        );
+        store.seed_bulk_pull("US", date(2026, 11, 10), 1);
+
+        let answer = products
+            .bulk_closes("US", &[bulk_at(date(2026, 11, 11))], true)
+            .await
+            .unwrap();
+
+        assert!(answer.dates["2026-11-11"].rows["AAPL"].change_pct.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_bulk_move_against_an_unmarked_previous_session_is_absent() {
+        let server = MockServer::start().await;
+        mount_bulk(&server, "2026-11-11", bulk_payload()).await;
+        let (products, store, _) = setup(&server).await;
+        // The rows are in DailySnapshot, but no completed-pull marker says the
+        // session was whole. A market-wide move measured against a partial write
+        // would publish a percentage nobody can trust.
+        store.seed_daily(
+            "US",
+            "AAPL",
+            vec![seeded_bar("AAPL", date(2026, 11, 10), 220.0, Some(221.0))],
+        );
+
+        let answer = products
+            .bulk_closes("US", &[bulk_at(date(2026, 11, 11))], true)
+            .await
+            .unwrap();
+
+        assert!(answer.dates["2026-11-11"].rows["AAPL"].change_pct.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_bulk_move_uses_the_adjusted_close_when_the_raw_close_is_missing() {
+        let server = MockServer::start().await;
+        mount_bulk(&server, "2026-11-11", bulk_payload()).await;
+        let (products, store, _) = setup(&server).await;
+        store.seed_daily(
+            "US",
+            "AAPL",
+            vec![seeded_bar("AAPL", date(2026, 11, 10), 220.0, None)],
+        );
+        store.seed_bulk_pull("US", date(2026, 11, 10), 1);
+
+        let answer = products
+            .bulk_closes("US", &[bulk_at(date(2026, 11, 11))], true)
+            .await
+            .unwrap();
+
+        let aapl = &answer.dates["2026-11-11"].rows["AAPL"];
+        // Neither side has a complete raw pair, so the adjusted series is used
+        // on both sides: 231.4 against 220.0, not the raw 231.7.
+        let expected = (231.4 / 220.0 - 1.0) * 100.0;
+        assert!((aapl.change_pct.unwrap() - expected).abs() < 1e-9);
     }
 
     #[tokio::test]

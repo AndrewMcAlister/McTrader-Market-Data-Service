@@ -277,7 +277,9 @@ impl Collector {
     /// observation into `SymbolPriceCache`: EODHD publishes that feed for the US only. The
     /// seed is the top of the last settled session by dollar volume, so it needs no configured
     /// list and is the set the books actually rank. A name the vendor cannot price is reported
-    /// in `missing` rather than making the exchange's data absent.
+    /// in `missing` rather than making the exchange's data absent. `Products::prices` writes
+    /// every row it fetches into `SymbolPriceCache`, so the snapshot is persisted, not merely
+    /// returned for this run's availability check.
     async fn price_universe(&self, window: MarketWindow, now: DateTime<Utc>) -> Value {
         let exchange = window.market;
         let symbols = match self

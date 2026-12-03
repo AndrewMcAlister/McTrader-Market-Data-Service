@@ -35,7 +35,8 @@ use mmds::refresh::{bulk_request_type, RefreshFailure, RefreshJobs, RefreshStore
 use mmds::store::intraday::IntradayWindowPull;
 use mmds::store::models::{
     CachedPrice, DailyBarWrite, IndicatorWrite, IntradayBarWrite, Movers, PriceRow, SeriesKey,
-    SessionSymbolCount, StoredBar, StoredIndicator, StoredIntradayBar, UsageSummary, UtcSpan,
+    SessionClose, SessionSymbolCount, StoredBar, StoredIndicator, StoredIntradayBar, UsageSummary,
+    UtcSpan,
 };
 use mmds::store::{
     BulkPullRepository, DailyBarRepository, IndicatorRepository, IntradayRepository,
@@ -676,14 +677,22 @@ impl DailyBarRepository for FakeStore {
         &self,
         exchange: &str,
         session: NaiveDate,
-    ) -> Result<BTreeMap<String, f64>, StoreError> {
+    ) -> Result<BTreeMap<String, SessionClose>, StoreError> {
         let state = self.state();
         Ok(state
             .daily
             .iter()
             .filter(|((row_exchange, _), _)| row_exchange == exchange)
             .filter_map(|((_, symbol), bucket)| {
-                bucket.get(&session).map(|row| (symbol.clone(), row.close))
+                bucket.get(&session).map(|row| {
+                    (
+                        symbol.clone(),
+                        SessionClose {
+                            close: row.close,
+                            raw_close: row.raw_close,
+                        },
+                    )
+                })
             })
             .collect())
     }

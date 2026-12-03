@@ -316,16 +316,18 @@ instrument, and the silent fold is what made seven market-picture requests come 
 
 ## G-21 · `not-pulled`
 
-- **Location:** `src/products.rs` · `fn bulk_pull_is_complete(`
-- **Gates:** Whether `POST /bars/bulk` may serve a cached session, and whether a pull is marked
-  complete.
+- **Location:** `src/store/bulk.rs` · `fn bulk_pull_is_complete(`
+- **Gates:** Whether `POST /bars/bulk` may serve a cached session, and whether a pull — from the
+  egress route or the daily `POST /refresh` path — is marked complete.
 - **Trigger:** No `BulkSnapshotPull` marker for `(market, session)` and `allow_fetch:false` →
   `404 not-pulled`. After a pull: fewer rows than half the previous completed session's count, or
   no rows at all → no marker, and the requested key comes back in `partial`.
 - **Clear:** `allow_fetch:true` re-pulls the session (100 units); a complete pull writes the
   marker and every later read of it is free.
 - **Config:** none; the floor is `BULK_MIN_COMPLETENESS_RATIO`.
-- **Tests:** `tests/products.rs` · `a_pull_far_below_the_previous_session_is_partial_and_writes_no_marker`
+- **Tests:** `tests/products.rs` · `a_pull_far_below_the_previous_session_is_partial_and_writes_no_marker`;
+  `tests/refresh.rs` · `a_daily_pull_records_the_bulk_completeness_marker`,
+  `a_daily_pull_below_the_previous_session_is_not_marked_complete`
 
 The latest session in `DailySnapshot` can hold 1,881 rows against the ~27,714 a completed pull
 writes, because the vendor is still writing it. A partial set silently changes every derived
